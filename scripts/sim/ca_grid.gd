@@ -64,6 +64,13 @@ const STEAM_LIFE_SPAN := 55
 ## 위가 막혔을 때 관을 따라 내려가는 확률(3분의 2).
 const STEAM_DOWN_CHANCE := 3
 
+## 침식 설정 (alpha.6): 물이 흐르며 모래에 부딪히면 일정 확률로 모래를 흐름 방향으로 밀어낸다.
+## 값이 클수록 침식이 드물다(1/8 = 8번 중 1번).
+const EROSION_SIDE_MASK := 7
+const EROSION_DOWN_MASK := 15
+## 이번 틱에 물이 이만큼 움직였을 때만 침식한다(잔잔한 물에서는 모래가 그대로).
+const EROSION_FLOW_MIN := 10
+
 ## 열 계산은 2틱마다(≈15 Hz). 모바일 예산 확보용.
 const THERMAL_EVERY := 2
 const THERMAL_STEP := 0.85
@@ -84,6 +91,8 @@ var cell_size: float = 1.0
 var thermal_every: int = THERMAL_EVERY
 ## RGB 재계산이 필요한 청크 표시.
 var rgb_dirty: PackedByteArray
+## 마지막 update_rgb()에서 실제로 다시 그린 청크 수(0이면 텍스처 갱신을 건너뛴다).
+var rgb_dirty_count: int = 0
 var _rgb_full_dirty: bool = true
 
 var cells: PackedByteArray
@@ -94,6 +103,11 @@ var shade: PackedByteArray
 var rgb_buffer: PackedByteArray
 ## 칸→청크 번호. 320×240(청크 1200개)은 1바이트에 안 들어가므로 32비트 정수로 둔다.
 var cell_chunk: PackedInt32Array
+## 청크 번호 → 청크 열·행 (이웃 청크 깨우기용, 나눗셈을 피한다).
+var chunk_cx: PackedInt32Array
+var chunk_cy: PackedInt32Array
+## 이번 틱에 이미 깨운 청크 경계 방향(bit). 같은 방향은 한 번만 깨워 배열 쓰기를 줄인다.
+var chunk_wake: PackedByteArray
 var cell_edge: PackedByteArray
 var chunk_active: PackedByteArray
 var chunk_next: PackedByteArray
@@ -110,6 +124,10 @@ var powder_count: int = 0
 var liquid_count: int = 0
 var gas_count: int = 0
 var fire_count: int = 0
+var water_count: int = 0
+var lava_count: int = 0
+## 이번 틱에 물이 실제로 움직인 횟수. 침식은 물이 흐르고 있을 때만 일어난다.
+var water_moves: int = 0
 var static_count: int = 0
 var heat_chunk_count: int = 0
 ## 가장 높은 셀 온도(°C). HUD 표시용.
@@ -139,6 +157,8 @@ var _kind: PackedByteArray
 var _solid_marked: PackedInt32Array = PackedInt32Array()
 ## 열별 액체 표면 y (없으면 999). update_rgb()에서 갱신한다.
 var col_surface: PackedInt32Array = PackedInt32Array()
+## 수면 계산용 행별 액체 칸 수 버퍼(매번 새로 만들지 않는다).
+var _row_counts: PackedInt32Array = PackedInt32Array()
 ## 액체가 있는 열들의 표면 중앙값(장면 전체 물높이 근사). 부력 계산용.
 var surface_y: int = 999
 ## 화면에서 붉게/푸르게 표시할 셀 목록 (열 계산 때 갱신)
@@ -174,6 +194,15 @@ func _init(width: int = WIDTH, height: int = HEIGHT) -> void:
 	rgb_buffer.resize(n * 3)
 	cell_chunk = PackedInt32Array()
 	cell_chunk.resize(n)
+	chunk_wake = PackedByteArray()
+	chunk_wake.resize(chunk_count)
+	chunk_cx = PackedInt32Array()
+	chunk_cy = PackedInt32Array()
+	chunk_cx.resize(chunk_count)
+	chunk_cy.resize(chunk_count)
+	for ci in range(chunk_count):
+		chunk_cx[ci] = ci % chunks_x
+		chunk_cy[ci] = ci / chunks_x
 	cell_edge = PackedByteArray()
 	cell_edge.resize(n)
 	chunk_active = PackedByteArray()
@@ -193,6 +222,8 @@ func _init(width: int = WIDTH, height: int = HEIGHT) -> void:
 	col_surface = PackedInt32Array()
 	col_surface.resize(w)
 	col_surface.fill(999)
+	_row_counts = PackedInt32Array()
+	_row_counts.resize(h)
 
 	_base_r = PackedByteArray()
 	_base_g = PackedByteArray()
@@ -237,8 +268,16 @@ func _init(width: int = WIDTH, height: int = HEIGHT) -> void:
 			cell_chunk[i] = cy * chunks_x + (x / cw)
 			var lx := x % cw
 			var ly := y % ch
-			if lx == 0 or lx == cw - 1 or ly == 0 or ly == ch - 1:
-				cell_edge[i] = 1
+			var em := 0
+			if lx == 0:
+				em |= 1
+			if lx == cw - 1:
+				em |= 2
+			if ly == 0:
+				em |= 4
+			if ly == ch - 1:
+				em |= 8
+			cell_edge[i] = em
 
 	# 청크별 이웃 목록(자기 자신 포함 3×3)
 	for cy in range(chunks_y):
@@ -328,6 +367,8 @@ func clear() -> void:
 	liquid_count = 0
 	gas_count = 0
 	fire_count = 0
+	water_count = 0
+	lava_count = 0
 	static_count = 0
 	heat_chunk_count = 0
 
@@ -497,7 +538,17 @@ func apply_wind_brush(center: Vector2, radius: float, direction: Vector2, streng
 			if moved[i] != 0:
 				continue
 			var m := cells[i]
-			if m != FIRE and m != SMOKE and m != ASH and m != STEAM:
+			if m == WATER or m == OIL or m == ACID:
+				# 물도 바람에 밀린다(파도). 표면의 물은 솟아올랐다가 옆으로 퍼져 물결이 된다.
+				if (_rng.randi() & 1) == 0:
+					continue
+				if yy > 0 and (_rng.randi() & 1) == 0:
+					var upj := i - w
+					if cells[upj] == EMPTY and solid[upj] == 0:
+						_move(i, upj)
+						affected += 1
+						continue
+			elif m != FIRE and m != SMOKE and m != ASH and m != STEAM:
 				continue
 			# 2칸 밀어 보고, 막혀 있으면 1칸만 민다.
 			var nx := xx + step_x * 2
@@ -522,9 +573,11 @@ func apply_wind_brush(center: Vector2, radius: float, direction: Vector2, streng
 
 func tick() -> void:
 	tick_count += 1
+	water_moves = 0
 	_thermal_tick()
 	moved.fill(0)
 	chunk_next.fill(0)
+	chunk_wake.fill(0)
 	if active_count > 0:
 		if powder_count + liquid_count > 0:
 			_tick_pass_down()
@@ -615,12 +668,13 @@ func _update_powder(i: int, x: int, y: int, m: int) -> void:
 			if bm == EMPTY:
 				_move(i, below)
 				return
-			var bk := int(_kind[bm])
-			if bk == M.KIND_LIQUID or bk == M.KIND_GAS:
-				# 무거운 가루는 액체·기체 속을 가라앉고, 가벼운 재는 뜬다
-				if _density[m] > _density[bm]:
-					_swap(i, below)
-					return
+			if bm != m:
+				var bk := int(_kind[bm])
+				if bk == M.KIND_LIQUID or bk == M.KIND_GAS:
+					# 무거운 가루는 액체·기체 속을 가라앉고, 가벼운 재는 뜬다
+					if _density[m] > _density[bm]:
+						_swap(i, below)
+						return
 		# 대각선 아래
 		var first_right := (_rng.randi() & 1) == 0
 		if first_right:
@@ -668,18 +722,20 @@ func _update_liquid(i: int, x: int, y: int, m: int) -> void:
 				_change(i + w, SMOKE, 60)
 				_make_steam(i)
 				return
-		# 용암과 만나면 돌 + 증기
-		if _lava_neighbor(i, x, y) >= 0:
+		# 용암과 만나면 돌 + 증기 (용암이 한 칸이라도 있을 때만 이웃을 확인한다)
+		if lava_count > 0:
 			var lj := _lava_neighbor(i, x, y)
-			_change(lj, STONE)
-			_make_steam(i)
-			return
+			if lj >= 0:
+				_change(lj, STONE)
+				_make_steam(i)
+				return
 	elif m == LAVA:
-		if _water_neighbor(i, x, y) >= 0:
+		if water_count > 0:
 			var wj := _water_neighbor(i, x, y)
-			_make_steam(wj)
-			_change(i, STONE)
-			return
+			if wj >= 0:
+				_make_steam(wj)
+				_change(i, STONE)
+				return
 	elif m == ACID:
 		chunk_next[int(cell_chunk[i])] = 1
 		_try_corrode(i, x, y)
@@ -692,13 +748,19 @@ func _update_liquid(i: int, x: int, y: int, m: int) -> void:
 			if bm == EMPTY:
 				_move(i, below)
 				return
-			var bk := int(_kind[bm])
-			if bk == M.KIND_LIQUID and _density[m] > _density[bm] + 0.05:
-				_swap(i, below)
-				return
-			if bk == M.KIND_GAS:
-				_swap(i, below)
-				return
+			if bm != m:
+				var bk := int(_kind[bm])
+				if bk == M.KIND_LIQUID:
+					if _density[m] > _density[bm] + 0.05:
+						_swap(i, below)
+						return
+				elif bk == M.KIND_GAS:
+					_swap(i, below)
+					return
+				elif bm == SAND and m == WATER and water_moves >= EROSION_FLOW_MIN and (_rng.randi() & EROSION_DOWN_MASK) == 0:
+					# 물이 위에서 쏟아져 내려와 모래에 부딪히면 모래를 옆으로 밀어낸다(침식).
+					var sdir := 1 if ((_rng.randi() & 1) == 0) else -1
+					_wash_sand(below, x, y + 1, sdir)
 		# 대각선 아래
 		var first_right := (_rng.randi() & 1) == 0
 		if first_right:
@@ -729,10 +791,44 @@ func _update_liquid(i: int, x: int, y: int, m: int) -> void:
 		if sm == EMPTY:
 			_move(i, j)
 			return
+		if sm == m:
+			continue
 		var sk := int(_kind[sm])
 		if sk == M.KIND_GAS:
 			_swap(i, j)
 			return
+		# 물이 옆으로 흐르며 노출된 모래에 부딪히면 흐름 방향으로 모래를 밀어낸다(파도·흐름 침식).
+		if sm == SAND and m == WATER and water_moves >= EROSION_FLOW_MIN and (_rng.randi() & EROSION_SIDE_MASK) == 0:
+			if _wash_sand(j, nx, y, dir):
+				_move(i, j)
+				return
+
+
+## 물 흐름에 의한 모래 침식 (alpha.6).
+## 모래의 위가 비어 있거나 액체인 '노출된' 모래만, 흐름 방향(dx) 칸이 비어 있거나 물이면
+## 그쪽으로 한 칸 밀려난다. 물은 모래가 비킨 자리로 들어간다.
+## → 파도·쏟아지는 물·바람이 모래 언덕의 바깥층을 조금씩 깎아 물 흐름 방향으로 옮긴다.
+func _wash_sand(i: int, x: int, y: int, dx: int) -> bool:
+	var cs := cells
+	var gw := w
+	if y > 0:
+		var upm := cs[i - gw]
+		if upm != EMPTY and int(_kind[upm]) != M.KIND_LIQUID:
+			return false
+	var nx := x + dx
+	if nx < 0 or nx >= gw:
+		return false
+	var j := i + dx
+	if solid[j] != 0:
+		return false
+	var jm := cs[j]
+	if jm == EMPTY:
+		_move(i, j)
+		return true
+	if jm == WATER:
+		_swap(i, j)
+		return true
+	return false
 
 
 func _check_powder_heat(i: int, x: int, y: int) -> void:
@@ -1237,40 +1333,35 @@ func _thermal_tick() -> void:
 
 
 func _refresh_surface() -> void:
+	# 열별 액체 표면과 행별 액체 칸 수를 '한 번의 순회'로 동시에 센다(예전에는 두 번 순회).
 	var cs := cells
 	var gw := w
 	var gh := h
 	var kd := _kind
+	var rc := _row_counts
+	col_surface.fill(999)
+	var max_row := 0
 	var found_any := false
-	for x in range(gw):
-		var found := 999
-		for y in range(gh):
-			if kd[cs[y * gw + x]] == M.KIND_LIQUID:
-				found = y
-				break
-		col_surface[x] = found
-		if found < 999:
-			found_any = true
+	for y in range(gh):
+		var row := y * gw
+		var cnt := 0
+		for x in range(gw):
+			if int(kd[cs[row + x]]) == M.KIND_LIQUID:
+				cnt += 1
+				if col_surface[x] >= 999:
+					col_surface[x] = y
+					found_any = true
+		rc[y] = cnt
+		if cnt > max_row:
+			max_row = cnt
 	if not found_any:
 		surface_y = 999
 		return
 	# 행별 액체 칸 수: 배가 떠서 아래 칸이 가려진 열을 건너뛰고 실제 수면 높이를 찾는다.
-	var row_counts := PackedInt32Array()
-	row_counts.resize(gh)
-	var max_row := 0
-	for y in range(gh):
-		var cnt := 0
-		var row := y * gw
-		for x in range(gw):
-			if kd[cs[row + x]] == M.KIND_LIQUID:
-				cnt += 1
-		row_counts[y] = cnt
-		if cnt > max_row:
-			max_row = cnt
 	if max_row >= 6:
 		var thresh := maxi(3, int(float(max_row) * 0.25))
 		for y in range(gh):
-			if row_counts[y] >= thresh:
+			if rc[y] >= thresh:
 				surface_y = y
 				return
 	# 아주 좁은 물기둥이면 기록된 열 표면의 중앙값으로 대신한다.
@@ -1303,23 +1394,31 @@ func _move(i: int, j: int) -> void:
 	lf[i] = 0
 	temp[i] = AMBIENT
 	moved[j] = 1
+	if cs[j] == WATER:
+		water_moves += 1
 	var cc := cell_chunk
 	var cn := chunk_next
-	var ca := chunk_active
+	var xm1 := chunks_x - 1
+	var ym1 := chunks_y - 1
 	var ci := int(cc[i])
 	cn[ci] = 1
-	ca[ci] = 1
-	if cell_edge[i] != 0:
-		for c in chunk_nbrs[ci]:
-			cn[c] = 1
-			ca[c] = 1
+	var ei := cell_edge[i]
+	if ei != 0:
+		var wm := chunk_wake[ci]
+		if (wm & ei) != ei:
+			chunk_wake[ci] = wm | ei
+			var cx := int(chunk_cx[ci])
+			var cy := int(chunk_cy[ci])
+			if (ei & 1) != 0 and cx > 0:
+				cn[ci - 1] = 1
+			if (ei & 2) != 0 and cx < xm1:
+				cn[ci + 1] = 1
+			if (ei & 4) != 0 and cy > 0:
+				cn[ci - chunks_x] = 1
+			if (ei & 8) != 0 and cy < ym1:
+				cn[ci + chunks_x] = 1
 	var cj := int(cc[j])
 	cn[cj] = 1
-	ca[cj] = 1
-	if cell_edge[j] != 0:
-		for c in chunk_nbrs[cj]:
-			cn[c] = 1
-			ca[c] = 1
 	rgb_dirty[ci] = 1
 	rgb_dirty[cj] = 1
 	if _source[cs[j]] > 0.0:
@@ -1339,23 +1438,31 @@ func _swap(i: int, j: int) -> void:
 	temp[i] = temp[j]
 	temp[j] = tt
 	moved[j] = 1
+	if cs[i] == WATER or cs[j] == WATER:
+		water_moves += 1
 	var cc := cell_chunk
 	var cn := chunk_next
-	var ca := chunk_active
+	var xm1 := chunks_x - 1
+	var ym1 := chunks_y - 1
 	var ci := int(cc[i])
 	cn[ci] = 1
-	ca[ci] = 1
-	if cell_edge[i] != 0:
-		for c in chunk_nbrs[ci]:
-			cn[c] = 1
-			ca[c] = 1
+	var ei := cell_edge[i]
+	if ei != 0:
+		var wm := chunk_wake[ci]
+		if (wm & ei) != ei:
+			chunk_wake[ci] = wm | ei
+			var cx := int(chunk_cx[ci])
+			var cy := int(chunk_cy[ci])
+			if (ei & 1) != 0 and cx > 0:
+				cn[ci - 1] = 1
+			if (ei & 2) != 0 and cx < xm1:
+				cn[ci + 1] = 1
+			if (ei & 4) != 0 and cy > 0:
+				cn[ci - chunks_x] = 1
+			if (ei & 8) != 0 and cy < ym1:
+				cn[ci + chunks_x] = 1
 	var cj := int(cc[j])
 	cn[cj] = 1
-	ca[cj] = 1
-	if cell_edge[j] != 0:
-		for c in chunk_nbrs[cj]:
-			cn[c] = 1
-			ca[c] = 1
 	rgb_dirty[ci] = 1
 	rgb_dirty[cj] = 1
 
@@ -1390,6 +1497,10 @@ func _count(m: int, d: int) -> void:
 		M.KIND_LIQUID:
 			liquid_count += d
 			active_count += d
+			if m == WATER:
+				water_count += d
+			elif m == LAVA:
+				lava_count += d
 		M.KIND_GAS:
 			gas_count += d
 			active_count += d
@@ -1469,6 +1580,8 @@ func recount_all() -> void:
 	liquid_count = 0
 	gas_count = 0
 	fire_count = 0
+	water_count = 0
+	lava_count = 0
 	static_count = 0
 	active_count = 0
 	max_temp = AMBIENT
@@ -1507,6 +1620,9 @@ func update_rgb() -> PackedByteArray:
 		for ci in range(chunk_count):
 			if rgb_dirty[ci] != 0:
 				dirty_chunks.append(ci)
+	rgb_dirty_count = dirty_chunks.size()
+	if dirty_chunks.size() == 0:
+		return rgb_buffer
 	if dirty_chunks.size() > 0:
 		var br := _base_r
 		var bg := _base_g

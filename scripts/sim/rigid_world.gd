@@ -21,6 +21,26 @@ const REFERENCE_Y := 115.0
 const GRAVITY := 980.0
 ## 부력 기준 유체(물) 밀도. 격자/강체 공통 근사 단위.
 const WATER_DENSITY := 1.0
+## 손으로 그린 '속이 빈 배' 판정 기준 (alpha.6).
+## 공기실이 이보다 작거나 선체에 비해 너무 작은 덩어리는 꽉 찬 덩어리로 보고 그대로 가라앉힌다.
+const BOAT_MIN_CAVITY := 16
+## 공기실 칸 수 ≥ 선체 칸 수 × 이 비율이어야 배로 인정(그보다 두꺼운 벽은 꽉 찬 덩어리).
+const BOAT_CAVITY_RATIO := 0.35
+## 공기실이 차지하는 바운딩 박스 비율 하한.
+const BOAT_CAVITY_BBOX_RATIO := 0.08
+## 배의 흘수(잠긴 비율) 목표. 질량 상한 = 목표 × (선체+공기실) 배수량.
+const FLOAT_LOAD_MIN := 0.55
+const FLOAT_LOAD_MAX := 0.86
+## 침수 판정: 뱃전이 수면보다 이만큼(칸) 더 깊게 잠겨야 '물이 넘친다'로 본다.
+const FLOOD_MARGIN_CELLS := 1.0
+## 이 시간(초) 이상 연속으로 깊게 잠겨야 침수가 시작된다(출렁임 방어).
+const FLOOD_DELAY := 0.5
+## 위로 빠르게 솟아오르는 중(px/s)에는 물이 배 밖으로 흘러나가는 것으로 보고 침수 시간을 되돌린다.
+## 물에 떨어진 배가 깊이 잠겼다가 튀어오르는 동안 침수되지 않게 한다.
+const FLOOD_RISE_SPEED := 25.0
+## 공기실이 완전히 차는 데 걸리는 시간(초). 한 번에 차지 않고 서서히 찬다.
+const FLOOD_FILL_SECONDS := 1.2
+
 ## 그리기 방식으로 만든 구조물(blob)에 쓸 수 있는 재질 → 강체 재질(대표) 대응.
 const BLOB_RIGID_MAP := {
 	4: WOOD, 9: IRON, 8: COPPER, 10: ALUMINUM, 3: STONE, 12: ICE, 11: STONE,
@@ -335,6 +355,30 @@ func spawn_blob_cells(cell_pixels: Array, cell_size_override: float = -1.0, rot:
 		var m2: float = float(Materials.DENSITY[int(p[2])]) * 0.001 * area
 		var d := Vector2(lx2, ly2) - com
 		inertia += m2 * (d.x * d.x + d.y * d.y + area / 6.0)
+	# 속이 빈 배(캐비티 보유) 판정 + 배수량 보정 (alpha.6)
+	#  - 보통·큰 붓으로 그린 두꺼운 구리·철 U자도 물에 뜨도록, 배는 '껍데기 유효 질량 상한'을 쓴다.
+	#  - 꽉 찬 덩어리(캐비티 없음/극히 작음)는 상한 대상이 아니라 기존처럼 그대로 가라앉는다.
+	var hull_n := 0
+	for h in hull:
+		if int(h[2]) >= 0:
+			hull_n += 1
+	var cav_n := cavity_set.size()
+	var bbox_n := float((max_cx - min_cx + 1) * (max_cy - min_cy + 1))
+	var is_boat: bool = cav_n >= BOAT_MIN_CAVITY \
+			and float(cav_n) >= BOAT_CAVITY_RATIO * float(hull_n) \
+			and float(cav_n) >= BOAT_CAVITY_BBOX_RATIO * bbox_n
+	var mass_eff := total_m
+	var float_load := 0.0
+	var cap_mass := 0.0
+	if is_boat:
+		# 질량 상한 = 흘수 목표 × (선체+공기실) 최대 배수량.
+		# 선체 비율이 큰(벽이 두꺼운) 배는 흘수를 조금 깊게 잡아, 침수되면 확실히 가라앉게 한다.
+		var hull_frac := float(hull_n) / float(hull_n + cav_n)
+		float_load = clampf(maxf(FLOAT_LOAD_MIN, hull_frac * 1.10), FLOAT_LOAD_MIN, FLOAT_LOAD_MAX)
+		cap_mass = float_load * float(hull_n + cav_n) * WATER_DENSITY * 0.001 * area
+		mass_eff = minf(total_m, cap_mass)
+	var mass_scale: float = mass_eff / total_m if total_m > 0.0 else 1.0
+	inertia *= mass_scale
 	var dom_mat := Materials.WOOD
 	var dom_n := -1
 	for mk in mat_cells.keys():
@@ -354,7 +398,7 @@ func spawn_blob_cells(cell_pixels: Array, cell_size_override: float = -1.0, rot:
 		cshape.shape = shp
 		cshape.position = rr.position + rr.size * 0.5
 		body.add_child(cshape)
-	body.mass = total_m
+	body.mass = mass_eff
 	body.inertia = maxf(inertia, 0.000001)
 	_configure_dynamic(body)
 	body.center_of_mass_mode = RigidBody2D.CENTER_OF_MASS_MODE_CUSTOM
@@ -366,19 +410,45 @@ func spawn_blob_cells(cell_pixels: Array, cell_size_override: float = -1.0, rot:
 		"kind": "blob", "label": "그린 구조물", "shape": "blob",
 		"size": Vector2(bw, bh), "radius": Vector2(bw, bh).length() * 0.5,
 		"half_height": bh * 0.5,
-		"mass": total_m, "inertia_cells": body.inertia, "drag_factor": 1.0,
+		"mass": mass_eff, "inertia_cells": body.inertia, "drag_factor": 1.0,
+		"mass_actual": total_m, "boat": is_boat, "float_load": float_load, "cap_mass": cap_mass,
+		"hull_cells": hull_n, "cavity_cells": cav_n,
 		"color": Materials.COLORS[dom_mat], "material": dom_rigid, "variant": "",
 		"burn_timer": 0, "corrode_timer": 0, "submerged": 0.0, "flooded": 0,
 		"cell_size": cs, "com_local": com, "pixels": pixels, "hull": hull,
 		"pixel_set": pixel_set, "runs": runs, "dom_material": dom_mat, "origin_cell": origin_cell,
 		"cavity_set": cavity_set, "flood_set": {}, "rim_top_ky": rim_top_ky,
+		"flood_timer": 0.0,
 		"rim_cells": _rim_cells_of(hull, rim_top_ky),
 		"bounds_local": Rect2(float(min_cx - origin_cell.x) * cs, float(min_cy - origin_cell.y) * cs, bw, bh),
 	})
+	_dry_cavity_in_grid(cavity_set, origin_cell, cs)
 	add_child(body)
 	_apply_damp(body, 0.0)
 	_dynamic.append(body)
 	return body
+
+
+## 구조물을 물속에 그렸을 때, 공기실 안에 들어 있던 액체를 빼서 마른 상태로 시작한다.
+## (수면에 겹쳐 그려도 첫 프레임부터 부력이 작용하고, 그리자마자 침수되지 않는다.)
+func _dry_cavity_in_grid(cavity_set: Dictionary, origin_cell: Vector2i, cs: float) -> void:
+	if grid == null or cavity_set.is_empty():
+		return
+	if absf(cs - float(grid.cell_size)) > 0.001:
+		return
+	if not grid.has_method("set_cell"):
+		return
+	var gw: int = int(grid.w)
+	var gh: int = int(grid.h)
+	for key in cavity_set.keys():
+		var gx: int = origin_cell.x + int(key.x)
+		var gy: int = origin_cell.y + int(key.y)
+		if gx < 0 or gx >= gw or gy < 0 or gy >= gh:
+			continue
+		var i: int = gy * gw + gx
+		var m: int = int(grid.cells[i])
+		if m != 0 and int(Materials.KIND[m]) == Materials.KIND_LIQUID:
+			grid.set_cell(gx, gy, Materials.EMPTY)
 
 
 ## 맨 윗줄(뱃전) 선체 칸 목록. 뱃전이 수면 아래로 잠기는지 빠르게 본다.
@@ -427,10 +497,12 @@ func _blob_greedy_runs(pixel_set: Dictionary, cs: float) -> Array:
 
 
 ## 모양 기반 부력(아르키메데스): 물에 잠긴 선체 칸 + 물에 잠긴 '마른 공기실' 칸이 물을 밀어낸다.
-## 공기실은 행별 좌우 끝 사이의 빈칸(배 안쪽)이다. 배가 기울어 뱃전(맨 윗줄)이 수면 아래로
-## 잠기면(=물이 넘쳐 들어오면) 수면 아래 공기실 칸이 침수되어 부력을 잃고 물 무게만큼 가라앉는다.
+## 공기실은 행별 좌우 끝 사이의 빈칸(배 안쪽)이다. 배가 기울어 뱃전(맨 윗줄)이 수면보다
+## 충분히 깊게(FLOOD_MARGIN_CELLS) FLOOD_DELAY 초 넘게 잠기면 물이 넘쳐 들어와 공기실이
+## 아래에서부터 서서히(틱당 몇 칸씩) 차고, 찬 칸은 부력을 잃고 물 무게만큼 가라앉는다.
+## 잠깐 출렁이며 뱃전이 물을 스치는 정도로는 침수되지 않는다.
 ## 칸마다 힘을 COM(무게중심) 기준 토크와 함께 더해 기울기·전복이 자연스럽게 나온다.
-func _apply_blob_buoyancy(b: RigidBody2D, info: Dictionary, resample: bool, water_y: float) -> void:
+func _apply_blob_buoyancy(b: RigidBody2D, info: Dictionary, resample: bool, water_y: float, delta: float) -> void:
 	if water_y > 9000.0:
 		if resample:
 			info.submerged = 0.0
@@ -451,6 +523,7 @@ func _apply_blob_buoyancy(b: RigidBody2D, info: Dictionary, resample: bool, wate
 	var by: float = b.position.y
 	var hull: Array = info.hull
 	var flood_set: Dictionary = info.flood_set
+	var cavity: Dictionary = info.cavity_set
 	# 1) 뱃전(맨 윗줄 선체)에서 가장 낮은 점이 수면 아래로 내려왔는지 매 프레임 본다.
 	var rim_cells: Array = info.get("rim_cells", [])
 	var rim_low := -1.0e9
@@ -460,16 +533,44 @@ func _apply_blob_buoyancy(b: RigidBody2D, info: Dictionary, resample: bool, wate
 		var ry0: float = by + wx0 * sr + wy0 * cr
 		if ry0 > rim_low:
 			rim_low = ry0
-	# 2) 뱃전이 잠기면 물이 넘쳐, 수면 아래 공기실 칸이 모두 물에 찬다(침수).
-	if rim_low > water_y and flood_set.size() < (info.cavity_set as Dictionary).size():
-		for h in hull:
-			if int(h[2]) < 0:
-				var lx1: float = (float(h[0]) + 0.5) * cs
-				var ly1: float = (float(h[1]) + 0.5) * cs
+	# 2) 뱃전이 '깊게' 잠긴 시간을 재고, 충분히 오래 잠겨 있을 때만 공기실이 서서히 찬다.
+	if flood_set.size() < cavity.size():
+		var margin: float = maxf(cs, 0.5) * FLOOD_MARGIN_CELLS
+		var ft: float = float(info.get("flood_timer", 0.0))
+		var rising: bool = b.linear_velocity.y < -FLOOD_RISE_SPEED
+		if rim_low > water_y + margin and not rising:
+			ft = minf(ft + delta, 5.0)
+		else:
+			# 출렁임으로 뱃전이 잠깐 스치거나 튀어오르는 중이면 빨리 원상복구된다.
+			ft = maxf(ft - delta * 2.5, 0.0)
+		info.flood_timer = ft
+		if ft >= FLOOD_DELAY:
+			var total: int = cavity.size()
+			var per_sec: float = maxf(8.0, float(total) / FLOOD_FILL_SECONDS)
+			var quota: int = maxi(1, int(ceil(per_sec * delta)))
+			# 수면 아래에 있으면서 아직 안 찬 공기실 칸을 모아 '깊은 칸부터' 채운다.
+			# (배가 뒤집혀도 수면을 기준으로 고르므로 항상 아래에서부터 찬다.)
+			var cand: Array = []
+			for h in hull:
+				if int(h[2]) >= 0:
+					continue
+				var key := Vector2i(int(h[0]), int(h[1]))
+				if flood_set.has(key):
+					continue
+				var lx1: float = (float(int(h[0])) + 0.5) * cs
+				var ly1: float = (float(int(h[1])) + 0.5) * cs
 				var wy1: float = by + lx1 * sr + ly1 * cr
-				if wy1 > water_y:
-					flood_set[Vector2i(int(h[0]), int(h[1]))] = true
-		info.flooded = flood_set.size()
+				if wy1 <= water_y:
+					continue
+				cand.append([wy1, key])
+			if not cand.is_empty():
+				cand.sort_custom(func(a, b): return float(a[0]) > float(b[0]))
+				var k := 0
+				while k < cand.size() and quota > 0:
+					flood_set[cand[k][1]] = true
+					k += 1
+					quota -= 1
+	info.flooded = flood_set.size()
 	var buoy_f_cell: float = WATER_DENSITY * 0.001 * GRAVITY * area
 	var flood_f_cell: float = WATER_DENSITY * 0.001 * GRAVITY * area
 	var fy := 0.0
@@ -911,7 +1012,7 @@ func _physics_process(_delta: float) -> void:
 			continue
 		var info: Dictionary = b.get_meta("info")
 		if String(info.shape) == "blob":
-			_apply_blob_buoyancy(b, info, resample, water_y)
+			_apply_blob_buoyancy(b, info, resample, water_y, _delta)
 			continue
 		var frac: float = float(info.get("submerged", 0.0))
 		if resample:

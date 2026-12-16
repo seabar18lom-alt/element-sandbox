@@ -24,7 +24,7 @@ const ThemeBuilder = preload("res://scripts/ui/theme_builder.gd")
 const CA_W := 160
 const CA_H := 120
 const TICK_HZ := 30.0
-const VERSION_TEXT := "v0.1.0-alpha.5"
+const VERSION_TEXT := "v0.1.0-alpha.6"
 const BRUSH_SIZES := [3.0, 6.0, 11.0]
 const BRUSH_NAMES := ["작게", "보통", "크게"]
 const BOX_SIZE := Vector2(12.0, 8.0)
@@ -34,6 +34,11 @@ const SCREEN_MODES := [
 	{"w": 160, "h": 120, "name": "기본 160×120", "button": "기본 160×120"},
 	{"w": 320, "h": 240, "name": "넓은 정밀 320×240", "button": "넓은 정밀 320×240"},
 ]
+## 한 프레임에 CA 틱을 몇 번까지 돌릴지 정하는 예산(ms). 320×240은 장면이 무거워질 수 있어
+## 예산에 맞춰 스텝 수를 줄이고, 밀린 시간은 버려 터치가 먹통이 되지 않게 한다.
+const FRAME_BUDGET_MS_160 := 9.0
+const FRAME_BUDGET_MS_320 := 14.0
+
 const DRAW_MODE_WALL := 0
 const DRAW_MODE_GRAVITY := 1
 const DRAW_MODE_NAMES := ["고정 벽", "중력 물체"]
@@ -50,6 +55,7 @@ const PRESET_NAMES := [
 	"증류 실험(기울어진 냉각관)",
 	"기어 트레인 & 전자석 크레인",
 	"철배 vs 쇠덩어리 부력 실험",
+	"파도로 모래언덕 깎기",
 ]
 
 # 모델
@@ -75,6 +81,9 @@ var paused := false
 var speed := 1.0
 var _accum := 0.0
 var _tick_ms_avg := 0.0
+## 마지막 프레임에서 실제로 돌린 CA 틱 수(프레임 드랍 방어 동작 확인용).
+var _last_steps := 0
+var _hud_tick := 0
 var _medium_level := Medium.Level.NORMAL
 var _screen_mode := 0
 var _draw_mode := DRAW_MODE_WALL
@@ -1244,7 +1253,7 @@ func _apply_preset(index: int) -> void:
 	if _clear_dialog != null:
 		_clear_dialog.visible = false
 	_set_paused(false)
-	if index == 6:
+	if index == 6 or index == 7:
 		_set_screen_mode(1, false, false)
 	grid.clear()
 	rigid.clear_all()
@@ -1264,6 +1273,8 @@ func _apply_preset(index: int) -> void:
 			_preset_gear_crane()
 		6:
 			_preset_boat_buoyancy()
+		7:
+			_preset_wave_erosion()
 		_:
 			rigid.preset_feather_iron()
 			_show_notice("깃털과 쇠공을 같은 높이에 놓았습니다. 매질을 바꾼 뒤 프리셋을 다시 골라 비교해 보세요.")
@@ -1503,6 +1514,23 @@ func _preset_boat_buoyancy() -> void:
 	if sc != 2:
 		pass
 	_show_notice("철배 vs 쇠덩어리 — 왼쪽 꽉 찬 철 덩어리는 가라앉고, 가운데 U자 철배와 오른쪽 나무배는 속이 빈 공기실이 물을 밀어내 떠서 출렁입니다. 배 안으로 물이 넘치면 부력이 줄어 가라앉습니다.")
+
+
+## 파도로 모래언덕 깎기 (alpha.6) — 물이 흐르면 모래가 흐름 방향으로 씻겨 나간다.
+## 수조 왼쪽에 물, 오른쪽에 모래언덕을 쌓고, 위에서 철 상자를 떨어뜨려 파도를 만든다.
+## 상자가 만든 파도가 언덕을 때리면 모래가 깎여 오른쪽으로 밀려 쌓인다. 바람 도구로도 파도를 만들 수 있다.
+func _preset_wave_erosion() -> void:
+	_select_medium(Medium.Level.NORMAL, false)
+	rigid.set_floor_material(RigidWorld.STONE)
+	_p_rect(10, 14, 36, 115, Materials.STONE)
+	_p_rect(150, 154, 36, 115, Materials.STONE)
+	_p_rect(14, 150, 112, 115, Materials.STONE)
+	_p_rect(14, 92, 88, 112, Materials.WATER)
+	for i in range(-22, 23):
+		var hgt := int(round(30.0 * (1.0 - absf(float(i)) / 23.0)))
+		_p_rect(118 + i, 119 + i, 112 - hgt, 112, Materials.SAND)
+	rigid.spawn_box(Vector2(100.0, 10.0), Vector2(30.0, 22.0), RigidWorld.IRON)
+	_show_notice("파도로 모래언덕 깎기 — 위에서 떨어지는 철 상자가 물을 밀어 파도를 만들고, 파도가 오른쪽 모래언덕을 깎아 모래를 흐름 방향으로 씻어냅니다. 바람 도구로 물을 밀어도 파도가 일어납니다.")
 
 
 ## 배를 물에 띄울 때, 배가 차지하는 칸(선체+공기실)의 물을 비워 공기실을 마른 상태로 시작한다.
@@ -2143,19 +2171,31 @@ func _process(delta: float) -> void:
 	if not paused:
 		_accum += delta * speed
 		var step := 1.0 / TICK_HZ
+		var max_steps := _max_steps_for_frame()
 		var steps := 0
-		while _accum >= step and steps < 4:
+		while _accum >= step and steps < max_steps:
 			_simulate_tick()
 			_accum -= step
 			steps += 1
-		if _accum > step * 4.0:
-			_accum = 0.0
+		_last_steps = steps
+		# 예산을 넘겨 밀린 시간이 쌓이면 다음 프레임에 몰아 돌아 프레임이 무너진다. 한 스텝만 남기고 버린다.
+		if _accum > step:
+			_accum = step
 	if _tex_dirty:
 		_refresh_ca_texture()
 	_guard_destroyed_grab()
 	_update_energy_panel()
 	_update_machine_panel()
 	_update_hud()
+
+
+## 이번 프레임에 돌릴 CA 틱 수. 최근 틱 비용(_tick_ms_avg)이 예산을 넘으면 1로 줄인다.
+func _max_steps_for_frame() -> int:
+	var budget: float = FRAME_BUDGET_MS_320 if _screen_mode == 1 else FRAME_BUDGET_MS_160
+	if _tick_ms_avg <= 0.01:
+		return 4
+	var fits := int(budget / _tick_ms_avg)
+	return clampi(fits, 1, 4)
 
 
 ## 집기 중이던 강체가 불타거나 녹아 사라지면 드래그 상태를 안전하게 푼다.
@@ -2194,7 +2234,12 @@ func _refresh_ca_texture() -> void:
 	if ca_image.get_width() != grid.w or ca_image.get_height() != grid.h:
 		_rebuild_ca_resources()
 		return
-	ca_image.set_data(grid.w, grid.h, false, Image.FORMAT_RGB8, grid.update_rgb())
+	var buf := grid.update_rgb()
+	if grid.rgb_dirty_count == 0:
+		# 바뀐 칸이 없으면 230 KB 버퍼 복사와 텍스처 업로드를 건너뛴다.
+		_tex_dirty = false
+		return
+	ca_image.set_data(grid.w, grid.h, false, Image.FORMAT_RGB8, buf)
 	ca_texture.update(ca_image)
 	_tex_dirty = false
 
@@ -2234,6 +2279,10 @@ func _update_machine_panel() -> void:
 
 func _update_hud() -> void:
 	if _hud_label == null:
+		return
+	# 라벨 글자 갱신은 레이아웃 재계산을 부르므로 4프레임에 한 번만 한다.
+	_hud_tick += 1
+	if _hud_tick % 4 != 1:
 		return
 	var fps := int(round(Engine.get_frames_per_second()))
 	if _compact_hud:

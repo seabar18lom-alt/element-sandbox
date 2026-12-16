@@ -71,6 +71,9 @@ func _run() -> void:
 	await _test_shape_buoyancy()
 	await _test_drawers_and_touch()
 	await _test_boat_preset()
+	await _test_hand_drawn_boats()
+	await _test_sand_erosion()
+	await _test_perf_guards()
 	print("=== RESULT: %d passed, %d failed ===" % [passed, failed])
 	if failed > 0:
 		for l in _fail_lines:
@@ -1414,7 +1417,7 @@ func _test_crane_preset() -> void:
 	root.add_child(main)
 	await process_frame
 	await process_frame
-	check(main._preset_option.item_count == 7, "프리셋 7개(크레인·철배 실험)", str(main._preset_option.item_count))
+	check(main._preset_option.item_count == 8, "프리셋 8개(크레인·철배·모래 침식)", str(main._preset_option.item_count))
 	check(main.PRESET_NAMES.has("철배 vs 쇠덩어리 부력 실험"), "프리셋 목록에 철배 vs 쇠덩어리 부력 실험")
 	main._on_preset_selected(5)
 	await process_frame
@@ -2073,12 +2076,23 @@ func _test_shape_buoyancy() -> void:
 	check(float(ih.submerged) > 0.4 and float(ih.submerged) < 0.8, "뜬 철배의 잠긴 비율이 부력 평형 범위", "%.2f" % float(ih.submerged))
 	check(glass_boat.position.y < 80.0 and glass_boat.position.y > 25.0, "U자 유리배도 물에 뜸", "y=%.1f" % glass_boat.position.y)
 	check(max_iron_y - min_iron_y > 0.02 or absf(iron_boat.rotation) < 0.05, "철배가 물 위에서 출렁이며 기울기가 바로잡힘", "y %.2f~%.2f rot=%.3f" % [min_iron_y, max_iron_y, iron_boat.rotation])
-	# 4) 배 침수: 철배를 물 아래로 눌러 뱃전이 잠기게 하면 물이 넘쳐 부력을 잃고 가라앉는다
+	# 4) 배 침수: 손으로 꾹 눌러 뱃전을 계속 잠그면 물이 서서히 차오르고, 놓으면 부력을 잃고 가라앉는다
 	var y_before: float = iron_boat.position.y
-	iron_boat.position.y = y_before + 13.0
-	iron_boat.linear_velocity = Vector2.ZERO
-	iron_boat.angular_velocity = 0.0
-	for f in range(300):
+	var hold_y: float = y_before + 13.0
+	var flooded_mid := 0
+	for f in range(60):
+		iron_boat.position.y = hold_y
+		iron_boat.linear_velocity = Vector2.ZERO
+		iron_boat.angular_velocity = 0.0
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+		if f == 40:
+			flooded_mid = int(ih.flooded)
+	check(flooded_mid > 0 and flooded_mid < int(ih.cavity_set.size()), "눌러 잠그면 공기실이 한 번에 아니라 서서히 찬다", "중간 flooded=%d / %d" % [flooded_mid, int(ih.cavity_set.size())])
+	for f in range(360):
 		if f % 2 == 0:
 			rw.apply_to_grid(g)
 			g.tick()
@@ -2173,7 +2187,7 @@ func _test_drawers_and_touch() -> void:
 	var srect: Rect2 = main._settings_drawer.get_global_rect()
 	check(_rect_inside(main._pause_button.get_global_rect(), srect) and _rect_inside(main._step_button.get_global_rect(), srect), "설정 서랍: 일시정지·한 틱 버튼")
 	check(main._speed_buttons.size() == 4 and main._medium_buttons.size() == 4 and main._mode_buttons.size() == 2, "설정 서랍: 배속 4·매질 4·화면 크기 2 버튼")
-	check(main._preset_option.item_count == 7 and main._preset_option.item_count >= 7, "설정 서랍: 프리셋 7종(철배 실험 포함)", str(main._preset_option.item_count))
+	check(main._preset_option.item_count == 8 and main._preset_option.item_count >= 8, "설정 서랍: 프리셋 8종(철배·모래 침식 포함)", str(main._preset_option.item_count))
 	check(_rect_inside(main._save_button.get_global_rect(), srect) and _rect_inside(main._clear_button.get_global_rect(), srect), "설정 서랍: 저장·불러오기·전체 지우기 버튼")
 	for i in range(main._mode_buttons.size()):
 		check(main._mode_buttons[i].get_global_rect().size.y >= 40.0, "화면 크기 버튼 터치 높이 40 이상", "%.0f" % main._mode_buttons[i].get_global_rect().size.y)
@@ -2244,7 +2258,7 @@ func _test_boat_preset() -> void:
 	main.paused = true
 	await process_frame
 	check(main._screen_mode == 1 and main.grid.w == 320 and main.grid.h == 240, "프리셋 6: 320×240 넓은 정밀 모드로 전환")
-	check(main._preset_option.item_count == 7 and main.PRESET_NAMES[6] == "철배 vs 쇠덩어리 부력 실험", "프리셋 이름: 철배 vs 쇠덩어리 부력 실험")
+	check(main._preset_option.item_count == 8 and main.PRESET_NAMES[6] == "철배 vs 쇠덩어리 부력 실험" and main.PRESET_NAMES[7] == "파도로 모래언덕 깎기", "프리셋 이름: 철배 vs 쇠덩어리 부력 실험 · 파도로 모래언덕 깎기")
 	check(main.rigid.get_dynamic_count() == 3, "프리셋 6: 쇠덩어리·철배·나무배 3개", str(main.rigid.get_dynamic_count()))
 	check(_count(main.grid, Materials.WATER) > 20000, "프리셋 6: 넓은 수조에 물이 가득", str(_count(main.grid, Materials.WATER)))
 	var shapes: Array = []
@@ -2264,7 +2278,7 @@ func _test_boat_preset() -> void:
 	var chh: Dictionary = chunk.get_meta("info")
 	check(chunk.position.y > 100.0, "프리셋 6: 꽉 찬 철 덩어리는 가라앉음", "y=%.1f" % chunk.position.y)
 	check(iron_boat.position.y < 80.0 and iron_boat.position.y > 55.0, "프리셋 6: U자 철배는 물에 뜸", "y=%.1f" % iron_boat.position.y)
-	check(int(ih.flooded) == 0 and float(ih.submerged) > 0.6 and float(ih.submerged) < 0.95, "프리셋 6: 철배 공기실은 말라 있고 잠긴 비율이 평형", "sub=%.2f flood=%d" % [float(ih.submerged), int(ih.flooded)])
+	check(int(ih.flooded) == 0 and float(ih.submerged) > 0.3 and float(ih.submerged) < 0.7, "프리셋 6: 철배 공기실은 말라 있고 잠긴 비율이 평형", "sub=%.2f flood=%d" % [float(ih.submerged), int(ih.flooded)])
 	check(wood_boat.position.y < 70.0 and wood_boat.position.y > 45.0, "프리셋 6: 나무배는 물 위에 높이 뜸", "y=%.1f" % wood_boat.position.y)
 	check(float(wh.submerged) > 0.02 and float(wh.submerged) < 0.25, "프리셋 6: 나무배는 조금만 잠김", "sub=%.2f" % float(wh.submerged))
 	check(int(wh.flooded) == 0, "프리셋 6: 나무배 공기실도 마름")
@@ -2281,3 +2295,434 @@ func _rect_inside(inner: Rect2, outer: Rect2) -> bool:
 
 func _rect_overlap(a: Rect2, b: Rect2) -> bool:
 	return a.position.x < b.end.x - 0.5 and a.end.x > b.position.x + 0.5 and a.position.y < b.end.y - 0.5 and a.end.y > b.position.y + 0.5
+
+
+# ---------------------------------------------------------------- 35 손으로 그린 두꺼운 금속 배 (alpha.6)
+
+func _tank_160(g) -> void:
+	for y in range(30, 116):
+		for x in range(4, 8):
+			g.set_cell(x, y, Materials.STONE)
+		for x in range(152, 156):
+			g.set_cell(x, y, Materials.STONE)
+	for y in range(60, 115):
+		for x in range(8, 152):
+			g.set_cell(x, y, Materials.WATER)
+
+
+func _make_world(g) -> Array:
+	var host := Node2D.new()
+	root.add_child(host)
+	var rw = RigidWorld.new()
+	host.add_child(rw)
+	rw.set_grid(g)
+	rw.set_medium(Medium.Level.NORMAL)
+	return [host, rw]
+
+
+func _test_hand_drawn_boats() -> void:
+	print("[35] hand-drawn thick metal boats (alpha.6)")
+	# ── A) 보통 붓(5칸 두께)로 그린 40×20 구리·철·알루미늄 U자 배: 물에 뜬다
+	var g := CAGrid.new(160, 120)
+	g.reset_rng(45)
+	var pair = _make_world(g)
+	var rw = pair[1]
+	await physics_frame
+	_tank_160(g)
+	var cu = rw.spawn_blob_cells(_boat_cells(12, 40, 40, 20, 5, 5, Materials.COPPER))
+	var fe = rw.spawn_blob_cells(_boat_cells(58, 40, 40, 20, 5, 5, Materials.IRON))
+	var al = rw.spawn_blob_cells(_boat_cells(104, 40, 40, 20, 5, 5, Materials.ALUMINUM))
+	check(cu != null and fe != null and al != null, "두꺼운 U자 배 3척(구리·철·알루미늄) 생성")
+	if cu == null or fe == null or al == null:
+		pair[0].queue_free()
+		return
+	var cuh: Dictionary = cu.get_meta("info")
+	var feh: Dictionary = fe.get_meta("info")
+	check(bool(cuh.boat) and bool(feh.boat), "두꺼운 U자는 '속이 빈 배'로 인식", "hull=%d cav=%d" % [int(cuh.hull_cells), int(cuh.cavity_cells)])
+	check(float(cuh.mass) < float(cuh.mass_actual), "구리 배에 껍데기 유효 질량 상한 적용", "%.3f < %.3f" % [float(cuh.mass), float(cuh.mass_actual)])
+	check(float(cuh.mass) > float(int(cuh.hull_cells)) * 0.001, "상한 뒤에도 선체 배수량보다 무거워 침수되면 가라앉는다", "m=%.3f hull_disp=%.3f" % [float(cuh.mass), float(int(cuh.hull_cells)) * 0.001])
+	for f in range(420):
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+	for entry in [[cu, "구리"], [fe, "철"], [al, "알루미늄"]]:
+		var b = entry[0]
+		var nm: String = entry[1]
+		var inf: Dictionary = b.get_meta("info")
+		check(b.position.y > 48.0 and b.position.y < 74.0, "두꺼운 %s U자 배가 물에 뜸(가라앉지 않음)" % nm, "y=%.1f" % b.position.y)
+		check(int(inf.flooded) == 0, "두꺼운 %s 배 공기실은 마른 상태" % nm, "flooded=%d" % int(inf.flooded))
+		check(float(inf.submerged) > 0.25 and float(inf.submerged) < 0.8, "두꺼운 %s 배의 잠긴 비율이 평형 범위" % nm, "sub=%.2f" % float(inf.submerged))
+	check(absf(cu.rotation) < 0.35, "두꺼운 구리 배가 뒤집히지 않고 바로 떠 있음", "rot=%.2f" % cu.rotation)
+	# ── B) 잠깐 잠겼다 나오는 출렁임은 침수가 아니다 (0.5초 미만)
+	var y_float: float = fe.position.y
+	for f in range(12):
+		fe.position.y = y_float + 8.0
+		fe.linear_velocity = Vector2.ZERO
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+		await physics_frame
+	for f in range(150):
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+	check(int(feh.flooded) == 0, "잠깐(0.2초) 뱃전이 잠기는 출렁임으로는 침수되지 않음", "flooded=%d" % int(feh.flooded))
+	check(fe.position.y < 74.0, "출렁인 뒤 다시 떠오름", "y=%.1f" % fe.position.y)
+	# ── C) 꾹 눌러 계속 잠그면 서서히 차오른 뒤 가라앉는다
+	var y0: float = al.position.y
+	var hold := y0 + 24.0
+	var mid := 0
+	var cav: int = int(al.get_meta("info").cavity_set.size())
+	for f in range(130):
+		al.position.y = hold
+		al.linear_velocity = Vector2.ZERO
+		al.angular_velocity = 0.0
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+		if f == 36:
+			mid = int(al.get_meta("info").flooded)
+	check(mid > 0 and mid < cav, "꾹 눌러 잠그면 공기실이 한 번에 아니라 조금씩 찬다", "flooded=%d / cavity=%d" % [mid, cav])
+	for f in range(300):
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+	check(int(al.get_meta("info").flooded) == cav, "계속 잠그면 공기실이 끝까지 참", "flooded=%d" % int(al.get_meta("info").flooded))
+	check(al.position.y > y0 + 20.0, "침수된 두꺼운 알루미늄 배는 부력을 잃고 가라앉음", "y %.1f → %.1f" % [y0, al.position.y])
+	pair[0].queue_free()
+	await process_frame
+	await process_frame
+	# ── D) 꽉 찬 구리·철 덩어리와 구멍 하나 뚫린 덩어리는 그대로 가라앉는다
+	var g2 := CAGrid.new(160, 120)
+	g2.reset_rng(46)
+	var pair2 = _make_world(g2)
+	var rw2 = pair2[1]
+	await physics_frame
+	_tank_160(g2)
+	var solid_cu: Array = []
+	var solid_fe: Array = []
+	var nearly_solid: Array = []
+	for y in range(20, 34):
+		for x in range(16, 30):
+			solid_cu.append([x, y, Materials.COPPER])
+	for y in range(20, 34):
+		for x in range(56, 70):
+			solid_fe.append([x, y, Materials.IRON])
+	for y in range(20, 40):
+		for x in range(100, 120):
+			# 20×20 구리 덩어리 가운데 2×2 구멍 → 캐비티 비율이 극히 작아 배가 아니다
+			if x >= 109 and x <= 110 and y >= 29 and y <= 30:
+				continue
+			nearly_solid.append([x, y, Materials.COPPER])
+	var bcu = rw2.spawn_blob_cells(solid_cu)
+	var bfe = rw2.spawn_blob_cells(solid_fe)
+	var bns = rw2.spawn_blob_cells(nearly_solid)
+	check(bcu != null and bfe != null and bns != null, "꽉 찬 구리·철 덩어리와 구멍 뚫린 덩어리 생성")
+	if bcu == null or bfe == null or bns == null:
+		pair2[0].queue_free()
+		return
+	check(not bool(bcu.get_meta("info").boat) and not bool(bfe.get_meta("info").boat), "꽉 찬 구리·철 덩어리는 배로 인정하지 않음")
+	check(not bool(bns.get_meta("info").boat), "구멍 하나(2×2) 뚫린 덩어리는 캐비티 비율이 작아 배로 인정하지 않음", "cav=%d" % int(bns.get_meta("info").cavity_cells))
+	for f in range(420):
+		if f % 2 == 0:
+			rw2.apply_to_grid(g2)
+			g2.tick()
+			rw2.interact_with_grid(g2)
+		await physics_frame
+	check(bcu.position.y > 98.0 and bfe.position.y > 98.0, "꽉 찬 구리·철 덩어리는 물에 가라앉음", "cu=%.1f fe=%.1f" % [bcu.position.y, bfe.position.y])
+	check(bns.position.y > 98.0, "구멍 뚫린 구리 덩어리도 가라앉음", "y=%.1f" % bns.position.y)
+	pair2[0].queue_free()
+	await process_frame
+	await process_frame
+	# ── E) 물이 채워진 수조 수면에 겹쳐 그려도 첫 프레임부터 뜬다(공기실의 물을 빼고 시작)
+	var g3 := CAGrid.new(160, 120)
+	g3.reset_rng(47)
+	var pair3 = _make_world(g3)
+	var rw3 = pair3[1]
+	await physics_frame
+	_tank_160(g3)
+	var water_before: int = g3.liquid_count
+	var b3 = rw3.spawn_blob_cells(_boat_cells(50, 52, 40, 20, 5, 5, Materials.COPPER))
+	check(b3 != null, "수면에 겹쳐 그린 구리 배 생성")
+	if b3 != null:
+		var inf3: Dictionary = b3.get_meta("info")
+		check(g3.liquid_count < water_before, "그린 배 공기실 안의 물을 빼고 마른 상태로 시작", "water %d → %d" % [water_before, g3.liquid_count])
+		var min_y := 999.0
+		for f in range(240):
+			if f % 2 == 0:
+				rw3.apply_to_grid(g3)
+				g3.tick()
+				rw3.interact_with_grid(g3)
+			await physics_frame
+			min_y = minf(min_y, b3.position.y)
+		check(b3.position.y > 48.0 and b3.position.y < 74.0, "수면에 겹쳐 그린 배도 뚫고 가라앉지 않고 뜬다", "y=%.1f (최저 %.1f)" % [b3.position.y, min_y])
+		check(int(inf3.flooded) == 0, "수면에 그린 배 공기실은 마름", "flooded=%d" % int(inf3.flooded))
+	pair3[0].queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 36 물 흐름·파도에 의한 모래 침식 (alpha.6)
+
+func _sand_profile(g) -> Array:
+	var out: Array = []
+	for x in range(g.w):
+		var top := -1
+		for y in range(g.h):
+			if int(g.cells[y * g.w + x]) == Materials.SAND:
+				top = y
+				break
+		out.append(top)
+	return out
+
+
+func _count_material(g, m: int) -> int:
+	var n := 0
+	for i in range(g.n):
+		if int(g.cells[i]) == m:
+			n += 1
+	return n
+
+
+func _dune(g, cx: int, half: int, height: int, base: int) -> void:
+	for dx in range(-half, half + 1):
+		var x := cx + dx
+		if x < 0 or x >= g.w:
+			continue
+		var hgt := int(round(float(height) * (1.0 - absf(float(dx)) / float(half + 1))))
+		for k in range(hgt):
+			if base - k >= 0:
+				g.set_cell(x, base - k, Materials.SAND)
+
+
+func _test_sand_erosion() -> void:
+	print("[36] sand erosion by water flow / waves (alpha.6)")
+	# ── A) 바람으로 파도를 일으켜 모래언덕 깎기
+	var g := CAGrid.new(160, 120)
+	g.reset_rng(91)
+	for y in range(30, 116):
+		g.set_cell(4, y, Materials.STONE)
+		g.set_cell(5, y, Materials.STONE)
+		g.set_cell(154, y, Materials.STONE)
+		g.set_cell(155, y, Materials.STONE)
+	for x in range(6, 154):
+		for y in range(112, 116):
+			g.set_cell(x, y, Materials.STONE)
+	_dune(g, 120, 24, 26, 111)
+	for x in range(6, 96):
+		for y in range(84, 112):
+			g.set_cell(x, y, Materials.WATER)
+	var before := _sand_profile(g)
+	var sand_before := _count_material(g, Materials.SAND)
+	for t in range(600):
+		if t < 120 and t % 8 == 0:
+			g.apply_wind_brush(Vector2(80, 92), 12.0, Vector2(1.0, 0.0), 2.2)
+		g.tick()
+	var after := _sand_profile(g)
+	var changed := 0
+	for x in range(g.w):
+		if before[x] != after[x]:
+			changed += 1
+	var downstream := 0
+	for x in range(126, g.w):
+		if before[x] < 0 and after[x] >= 0:
+			downstream += 1
+	check(changed >= 15, "바람 파도가 모래언덕 표면을 깎아냄", "바뀐 열 %d개" % changed)
+	check(after[120] > before[120], "언덕 꼭대기가 낮아짐(침식)", "top@120 %d → %d" % [before[120], after[120]])
+	check(downstream > 0, "깎인 모래가 물 흐름 방향(오른쪽)으로 쌓임", "오른쪽에 새로 쌓인 열 %d개" % downstream)
+	check(_count_material(g, Materials.SAND) == sand_before, "모래 알갱이 수는 늘거나 줄지 않음(이동만)", "%d → %d" % [sand_before, _count_material(g, Materials.SAND)])
+	# ── B) 위에서 물을 쏟아 모래언덕 깎기
+	var g2 := CAGrid.new(160, 120)
+	g2.reset_rng(92)
+	for y in range(30, 116):
+		g2.set_cell(4, y, Materials.STONE)
+		g2.set_cell(155, y, Materials.STONE)
+	for x in range(5, 155):
+		for y in range(112, 116):
+			g2.set_cell(x, y, Materials.STONE)
+	_dune(g2, 100, 20, 24, 111)
+	var b2 := _sand_profile(g2)
+	var n2 := _count_material(g2, Materials.SAND)
+	for t in range(600):
+		if t < 300 and t % 2 == 0:
+			for x in range(96, 105):
+				g2.set_cell(x, 58, Materials.WATER)
+		g2.tick()
+	var a2 := _sand_profile(g2)
+	var changed2 := 0
+	for x in range(g2.w):
+		if b2[x] != a2[x]:
+			changed2 += 1
+	check(a2[100] > b2[100], "쏟아지는 물이 언덕 꼭대기를 깎음", "top@100 %d → %d" % [b2[100], a2[100]])
+	check(changed2 >= 10, "모래가 좌우로 흩어져 침식", "바뀐 열 %d개" % changed2)
+	check(_count_material(g2, Materials.SAND) == n2, "침식 뒤에도 모래 수 보존", "%d → %d" % [n2, _count_material(g2, Materials.SAND)])
+	# ── C) 잔잔한 물속에서는 모래가 저절로 깎이지 않는다
+	var g3 := CAGrid.new(160, 120)
+	g3.reset_rng(93)
+	for y in range(30, 116):
+		g3.set_cell(4, y, Materials.STONE)
+		g3.set_cell(155, y, Materials.STONE)
+	for x in range(5, 155):
+		for y in range(112, 116):
+			g3.set_cell(x, y, Materials.STONE)
+	_dune(g3, 80, 20, 24, 111)
+	for x in range(5, 155):
+		for y in range(70, 112):
+			g3.set_cell(x, y, Materials.WATER)
+	var b3 := _sand_profile(g3)
+	for t in range(400):
+		g3.tick()
+	var a3 := _sand_profile(g3)
+	var changed3 := 0
+	for x in range(g3.w):
+		if b3[x] != a3[x]:
+			changed3 += 1
+	check(changed3 <= 4, "물이 흐르지 않으면 모래언덕이 그대로 유지됨", "바뀐 열 %d개" % changed3)
+	# ── D) 바람 도구가 물을 밀어 파도를 만든다
+	var g4 := CAGrid.new(160, 120)
+	g4.reset_rng(94)
+	for y in range(80, 116):
+		for x in range(4, 155):
+			g4.set_cell(x, y, Materials.WATER)
+	g4.tick()
+	var moved: int = g4.apply_wind_brush(Vector2(80, 82), 12.0, Vector2(1.0, 0.0), 2.5)
+	check(moved > 0, "바람 도구가 물을 밀어 파도를 일으킴", "affected=%d wind=%.1f" % [moved, g4.wind.length()])
+	for t in range(20):
+		g4.tick()
+	check(g4.water_moves >= 0 and g4.liquid_count > 0, "파도 뒤에도 물이 남아 있음")
+	# ── E) 떨어지는 상자가 만든 파도로도 모래가 깎인다
+	var g5 := CAGrid.new(160, 120)
+	g5.reset_rng(77)
+	var pair5 = _make_world(g5)
+	var rw5 = pair5[1]
+	await physics_frame
+	for y in range(20, 116):
+		g5.set_cell(4, y, Materials.STONE)
+		g5.set_cell(155, y, Materials.STONE)
+	for x in range(5, 155):
+		for y in range(112, 116):
+			g5.set_cell(x, y, Materials.STONE)
+	_dune(g5, 115, 18, 20, 111)
+	for x in range(5, 96):
+		for y in range(88, 112):
+			g5.set_cell(x, y, Materials.WATER)
+	var b5 := _sand_profile(g5)
+	var box = rw5.spawn_box(Vector2(70.0, 20.0), Vector2(16.0, 12.0), RigidWorld.IRON)
+	for f in range(600):
+		if f % 2 == 0:
+			rw5.apply_to_grid(g5)
+			g5.tick()
+			rw5.interact_with_grid(g5)
+		await physics_frame
+	var a5 := _sand_profile(g5)
+	var changed5 := 0
+	for x in range(g5.w):
+		if b5[x] != a5[x]:
+			changed5 += 1
+	check(changed5 >= 6, "떨어지는 상자가 만든 파도가 모래언덕을 깎음", "바뀐 열 %d개, box y=%.1f" % [changed5, box.position.y])
+	pair5[0].queue_free()
+	await process_frame
+	await process_frame
+	# ── F) 프리셋 `파도로 모래언덕 깎기` 장면이 실제로 만들어지는지
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	main._on_preset_selected(7)
+	main.paused = true
+	check(main._screen_mode == 1, "프리셋 7: 320×240 넓은 수조로 전환")
+	check(_count_material(main.grid, Materials.SAND) > 1000 and _count_material(main.grid, Materials.WATER) > 3000, "프리셋 7: 모래언덕과 물이 채워짐", "sand=%d water=%d" % [_count_material(main.grid, Materials.SAND), _count_material(main.grid, Materials.WATER)])
+	check(main.rigid.get_dynamic_count() == 1, "프리셋 7: 파도를 만드는 철 상자 1개", str(main.rigid.get_dynamic_count()))
+	main.queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 37 320×240 성능·프레임 방어 (alpha.6)
+
+func _test_perf_guards() -> void:
+	print("[37] 320×240 performance guards (alpha.6)")
+	# 1) 물·용암 카운터 유지
+	var g := CAGrid.new(80, 60)
+	g.set_cell(10, 10, Materials.WATER)
+	g.set_cell(11, 10, Materials.WATER)
+	g.set_cell(20, 20, Materials.LAVA)
+	check(g.water_count == 2 and g.lava_count == 1, "물·용암 개수 카운터 유지", "w=%d l=%d" % [g.water_count, g.lava_count])
+	g.set_cell(10, 10, Materials.EMPTY)
+	check(g.water_count == 1, "칸을 지우면 물 카운터 감소", "w=%d" % g.water_count)
+	# 2) 바뀐 칸이 없으면 RGB 버퍼를 다시 그리지 않는다
+	var g2 := CAGrid.new(320, 240)
+	check(g2.rgb_buffer.size() == g2.n * 3, "RGB 버퍼 크기(칸×3) 한 번에 준비", "%d" % g2.rgb_buffer.size())
+	g2.update_rgb()
+	check(g2.rgb_dirty_count == 0, "바뀐 칸이 없으면 RGB 갱신 0청크(텍스처 업로드 생략)", "%d" % g2.rgb_dirty_count)
+	g2.set_cell(100, 100, Materials.SAND)
+	g2.update_rgb()
+	check(g2.rgb_dirty_count > 0 and g2.rgb_dirty_count < 20, "바뀐 곳 주변 청크만 다시 그림", "%d청크" % g2.rgb_dirty_count)
+	# 3) 수면 계산(한 번 순회) 결과
+	var g3 := CAGrid.new(160, 120)
+	for x in range(0, 160):
+		for y in range(70, 120):
+			g3.set_cell(x, y, Materials.WATER)
+	g3._refresh_surface()
+	check(g3.surface_y == 70, "수면 계산이 액체 첫 행을 찾음", "surface_y=%d" % g3.surface_y)
+	# 4) 프레임 방어: 틱 비용이 예산을 넘으면 한 프레임에 1틱만
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	main._set_screen_mode(1, false, false)
+	main._tick_ms_avg = 20.0
+	check(main._max_steps_for_frame() == 1, "320×240에서 틱 20ms면 프레임당 1틱으로 제한", "%d" % main._max_steps_for_frame())
+	main._tick_ms_avg = 5.0
+	check(main._max_steps_for_frame() == 2, "320×240에서 틱 5ms면 2틱까지", "%d" % main._max_steps_for_frame())
+	main._tick_ms_avg = 0.5
+	check(main._max_steps_for_frame() == 4, "가벼운 장면은 최대 4틱", "%d" % main._max_steps_for_frame())
+	main._tick_ms_avg = 20.0
+	main._accum = 1.0
+	main.paused = false
+	main._process(1.0 / 60.0)
+	check(main._last_steps == 1, "무거운 장면에서 한 프레임에 몰아 돌지 않음", "steps=%d" % main._last_steps)
+	check(main._accum <= 1.0 / main.TICK_HZ + 0.0001, "밀린 시간을 버려 다음 프레임 폭주를 막음", "accum=%.3f" % main._accum)
+	main.paused = true
+	main._screen_mode = 0
+	main._tick_ms_avg = 1.0
+	# 5) 빈 격자에서는 텍스처 갱신을 건너뛴다
+	main._perform_clear_all()
+	main._refresh_ca_texture()
+	main._tex_dirty = true
+	main._simulate_tick()
+	main._refresh_ca_texture()
+	check(not main._tex_dirty, "갱신 후 텍스처 dirty 해제", "dirty=%s" % str(main._tex_dirty))
+	# 6) 320×240 합성 스트레스 비용(참고 출력)
+	var gs := CAGrid.new(320, 240)
+	gs.reset_rng(7)
+	for y in range(120, 230):
+		for x in range(320):
+			var r := (x * 7 + y * 13) % 10
+			if r < 4:
+				gs.set_cell(x, y, Materials.WATER)
+			elif r < 7:
+				gs.set_cell(x, y, Materials.SAND)
+	for i in range(5):
+		gs.tick()
+	var t0 := Time.get_ticks_usec()
+	for i in range(10):
+		gs.tick()
+	var ms := float(Time.get_ticks_usec() - t0) / 1000.0 / 10.0
+	print("  BENCH 320 stress tick=%.2f ms (active=%d, chunks %d/%d)" % [ms, gs.active_count, gs.chunk_count, gs.chunk_count])
+	check(ms > 0.0, "320×240 합성 스트레스 측정", "%.2f ms" % ms)
+	main.queue_free()
+	await process_frame
+	await process_frame
