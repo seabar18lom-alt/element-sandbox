@@ -1,11 +1,18 @@
 extends RefCounted
-## 원소 입자 셀룰러 오토마타 (격자 160×120, 1바이트/칸).
+## 원소 입자 셀룰러 오토마타 (격자 160×120, 1바이트/칸) + 온도장.
 ##
-## - 세로 스캔 방향을 매 틱 번갈아 써서 좌우 치우침을 줄인다.
-## - 아래로 가는 입자(모래·물·재)는 아래→위로, 위로 가는 입자(불·연기)는 위→아래로 훑는다.
-## - moved[] 플래그로 한 틱에 같은 입자가 두 번 움직이지 않게 막는다.
-## - 16×15 청크(10×8=80개) 단위 활성 플래그: 움직임이 없던 청크는 다음 틱에 건너뛴다.
-## - 바람은 "연기·재·불"에만 작용하는 단순 상수 기반 이동(압력·유체 계산 없음).
+## alpha.2 확장
+##  - 물질 19종: 모래/물/돌/나무/불/연기/재 + 구리/철/알루미늄/유리/얼음 +
+##    기름/화약/용암/증기/산성액/히터
+##  - 온도장(PackedFloat32Array)과 열전도: 금속 > 물 > 돌/유리 > 나무/고무 순
+##  - 진공(공기 없음)에서는 불이 바로 꺼지고, 나무·기름·화약에 불이 옮지 않으며 바람도 없다
+##  - 물 100°C → 증기, 증기 식으면 물, 얼음 0°C → 물, 용암+물 → 돌+증기, 산성액 부식, 화약 폭발
+##  - 강체(solid) 마스크: 강체가 차지한 칸으로 입자가 통과하지 못한다
+##
+## 성능
+##  - 세로 스캔 방향을 매 틱 번갈아 써서 좌우 치우침을 줄인다.
+##  - 16×15 청크(10×8=80개) 단위 활성 플래그: 움직임이 없던 청크는 다음 틱에 건너뛴다.
+##  - 열 계산도 별도의 "뜨거운 청크" 집합만 계산하고, 상온으로 돌아온 청크는 자동으로 빠진다.
 
 const M = preload("res://scripts/sim/materials.gd")
 
@@ -28,9 +35,27 @@ const WOOD := 4
 const FIRE := 5
 const SMOKE := 6
 const ASH := 7
+const COPPER := 8
+const IRON := 9
+const ALUMINUM := 10
+const GLASS := 11
+const ICE := 12
+const OIL := 13
+const GUNPOWDER := 14
+const LAVA := 15
+const STEAM := 16
+const ACID := 17
+const HEATER := 18
+
+const AMBIENT := 20.0
+## 열 계산은 2틱마다(≈15 Hz). 모바일 예산 확보용.
+const THERMAL_EVERY := 2
+const THERMAL_STEP := 0.85
+const AIR_COOL := 0.012
 
 var cells: PackedByteArray
 var life: PackedByteArray
+var temp: PackedFloat32Array
 var moved: PackedByteArray
 var shade: PackedByteArray
 var rgb_buffer: PackedByteArray
@@ -38,6 +63,9 @@ var cell_chunk: PackedByteArray
 var cell_edge: PackedByteArray
 var chunk_active: PackedByteArray
 var chunk_next: PackedByteArray
+var heat_active: PackedByteArray
+var heat_next: PackedByteArray
+var solid: PackedByteArray
 var chunk_nbrs: Array = []
 
 var tick_count: int = 0
@@ -47,8 +75,14 @@ var liquid_count: int = 0
 var gas_count: int = 0
 var fire_count: int = 0
 var static_count: int = 0
+var heat_chunk_count: int = 0
+## 가장 높은 셀 온도(°C). HUD 표시용.
+var max_temp: float = AMBIENT
 
-## 전역 바람 벡터 (칸/틱 근사). 바람 브러시가 세팅하고 매 틱 10%씩 줄어든다.
+## 진공 여부 (공기 없음 — 불·바람·연소 불가)
+var in_vacuum: bool = false
+
+## 전역 바람 벡터 (칸/틱 근사).
 var wind: Vector2 = Vector2.ZERO
 
 var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
@@ -56,6 +90,25 @@ var _rng: RandomNumberGenerator = RandomNumberGenerator.new()
 var _base_r: PackedByteArray
 var _base_g: PackedByteArray
 var _base_b: PackedByteArray
+var _cond: PackedFloat32Array
+var _rate: PackedFloat32Array
+var _cap: PackedFloat32Array
+var _density: PackedFloat32Array
+var _source: PackedFloat32Array
+var _init_temp: PackedFloat32Array
+var _ignite: PackedFloat32Array
+var _flammable: PackedByteArray
+var _corrodible: PackedByteArray
+var _kind: PackedByteArray
+var _solid_marked: PackedInt32Array = PackedInt32Array()
+## 열별 액체 표면 y (없으면 999). update_rgb()에서 갱신한다.
+var col_surface: PackedInt32Array = PackedInt32Array()
+## 액체가 있는 열들의 표면 중앙값(장면 전체 물높이 근사). 부력 계산용.
+var surface_y: int = 999
+## 화면에서 붉게/푸르게 표시할 셀 목록 (열 계산 때 갱신)
+var hot_list: PackedInt32Array = PackedInt32Array()
+var _has_solid := false
+var _thermal_frame := 0
 
 
 func _init() -> void:
@@ -63,6 +116,9 @@ func _init() -> void:
 	cells.resize(N)
 	life = PackedByteArray()
 	life.resize(N)
+	temp = PackedFloat32Array()
+	temp.resize(N)
+	temp.fill(AMBIENT)
 	moved = PackedByteArray()
 	moved.resize(N)
 	shade = PackedByteArray()
@@ -77,6 +133,15 @@ func _init() -> void:
 	chunk_active.resize(CHUNK_COUNT)
 	chunk_next = PackedByteArray()
 	chunk_next.resize(CHUNK_COUNT)
+	heat_active = PackedByteArray()
+	heat_active.resize(CHUNK_COUNT)
+	heat_next = PackedByteArray()
+	heat_next.resize(CHUNK_COUNT)
+	solid = PackedByteArray()
+	solid.resize(N)
+	col_surface = PackedInt32Array()
+	col_surface.resize(WIDTH)
+	col_surface.fill(999)
 
 	_base_r = PackedByteArray()
 	_base_g = PackedByteArray()
@@ -89,6 +154,27 @@ func _init() -> void:
 		_base_r[m] = clampi(int(round(c.r * 255.0)), 12, 246)
 		_base_g[m] = clampi(int(round(c.g * 255.0)), 12, 246)
 		_base_b[m] = clampi(int(round(c.b * 255.0)), 12, 246)
+
+	_cond = PackedFloat32Array(M.CONDUCT)
+	_rate = PackedFloat32Array(M.THERMAL_RATE)
+	_cap = PackedFloat32Array()
+	_cap.resize(M.COUNT)
+	for m in range(M.COUNT):
+		_cap[m] = 0.39 / float(M.HEAT_CAP[m])
+	_density = PackedFloat32Array(M.DENSITY)
+	_source = PackedFloat32Array(M.SOURCE_TEMP)
+	_init_temp = PackedFloat32Array(M.INITIAL_TEMP)
+	_ignite = PackedFloat32Array(M.IGNITE_TEMP)
+	_flammable = PackedByteArray()
+	_flammable.resize(M.COUNT)
+	_corrodible = PackedByteArray()
+	_corrodible.resize(M.COUNT)
+	_kind = PackedByteArray()
+	_kind.resize(M.COUNT)
+	for m in range(M.COUNT):
+		_flammable[m] = 1 if M.FLAMMABLE[m] else 0
+		_corrodible[m] = 1 if M.CORRODIBLE[m] else 0
+		_kind[m] = int(M.KIND[m])
 
 	# 칸마다 고정된 밝기 변화(±6) + 칸→청크 색인
 	for y in range(HEIGHT):
@@ -134,18 +220,47 @@ func get_cell(x: int, y: int) -> int:
 	return cells[y * WIDTH + x]
 
 
+func get_temp(x: int, y: int) -> float:
+	if x < 0 or x >= WIDTH or y < 0 or y >= HEIGHT:
+		return AMBIENT
+	return temp[y * WIDTH + x]
+
+
+func set_temp(x: int, y: int, value: float) -> void:
+	if x < 0 or x >= WIDTH or y < 0 or y >= HEIGHT:
+		return
+	var i := y * WIDTH + x
+	temp[i] = value
+	_mark_heat(i)
+
+
 func set_cell(x: int, y: int, material: int, life_value: int = 0) -> void:
 	if x < 0 or x >= WIDTH or y < 0 or y >= HEIGHT:
 		return
-	_change(y * WIDTH + x, material, life_value)
+	var i := y * WIDTH + x
+	_change(i, material, life_value)
+	temp[i] = _init_temp[material]
+	if _source[material] > 0.0 or absf(_init_temp[material] - AMBIENT) > 0.5:
+		_mark_heat(i)
+
+
+func set_vacuum(value: bool) -> void:
+	in_vacuum = value
+	if in_vacuum:
+		wind = Vector2.ZERO
 
 
 func clear() -> void:
 	cells.fill(EMPTY)
 	life.fill(0)
+	temp.fill(AMBIENT)
 	moved.fill(0)
+	solid.fill(0)
+	_solid_marked.clear()
 	chunk_active.fill(0)
 	chunk_next.fill(0)
+	heat_active.fill(0)
+	heat_next.fill(0)
 	wind = Vector2.ZERO
 	tick_count = 0
 	active_count = 0
@@ -154,6 +269,59 @@ func clear() -> void:
 	gas_count = 0
 	fire_count = 0
 	static_count = 0
+	heat_chunk_count = 0
+
+
+# ---------------------------------------------------------------- 강체 마스크
+
+## 강체가 차지하는 칸을 표시한다. 입자는 이 칸으로 들어가지 못한다.
+func clear_solid() -> void:
+	var sm := solid
+	for k in range(_solid_marked.size()):
+		sm[_solid_marked[k]] = 0
+	_solid_marked.clear()
+	_has_solid = false
+
+
+func mark_solid(i: int) -> void:
+	if solid[i] != 0:
+		return
+	solid[i] = 1
+	_solid_marked.append(i)
+	_has_solid = true
+	if cells[i] != EMPTY:
+		_push_out(i)
+
+
+func is_solid(x: int, y: int) -> bool:
+	if x < 0 or x >= WIDTH or y < 0 or y >= HEIGHT:
+		return false
+	return solid[y * WIDTH + x] != 0
+
+
+## 강체가 밀고 들어온 칸의 입자를 가까운 빈 칸으로 밀어낸다(위로 4칸, 그다음 옆 2칸).
+## 자리를 못 찾으면 입자를 지우지 않고 그 칸에 둔다(강체가 비키면 다시 움직인다).
+func _push_out(i: int) -> void:
+	var x := i % WIDTH
+	var y := i / WIDTH
+	for up in range(1, 5):
+		var ny := y - up
+		if ny < 0:
+			break
+		var j := ny * WIDTH + x
+		if cells[j] == EMPTY and solid[j] == 0:
+			_move(i, j)
+			return
+	for dx in [-1, 1]:
+		for dy in range(-1, 2):
+			var nx: int = x + dx
+			var ny2: int = y + dy
+			if nx < 0 or nx >= WIDTH or ny2 < 0 or ny2 >= HEIGHT:
+				continue
+			var j2: int = ny2 * WIDTH + nx
+			if cells[j2] == EMPTY and solid[j2] == 0:
+				_move(i, j2)
+				return
 
 
 # ---------------------------------------------------------------- 그리기(붓)
@@ -179,12 +347,17 @@ func paint_circle(center: Vector2, material: int, radius: float) -> int:
 			if float(dx * dx + dy * dy) > r2:
 				continue
 			var i := row + xx
+			if solid[i] != 0 and material != EMPTY:
+				continue
 			var cur := cells[i]
 			if cur == material:
-				if material == FIRE or material == SMOKE:
+				if material == FIRE or material == SMOKE or material == STEAM:
 					life[i] = _initial_life(material)
 				continue
 			_change(i, material, _initial_life(material))
+			temp[i] = _init_temp[material]
+			if _source[material] > 0.0 or absf(_init_temp[material] - AMBIENT) > 0.5:
+				_mark_heat(i)
 			changed += 1
 	return changed
 
@@ -198,12 +371,16 @@ func _initial_life(material: int) -> int:
 		return 24 + (_rng.randi() % 22)
 	if material == SMOKE:
 		return 110 + (_rng.randi() % 130)
+	if material == STEAM:
+		return 150 + (_rng.randi() % 160)
 	return 0
 
 
-## 바람 브러시: 원 안의 연기·재·불을 드래그 방향으로 밀고 전역 바람을 세운다.
-## 반환값: 밀린 칸 수.
+## 바람 브러시: 원 안의 연기·재·불·증기를 드래그 방향으로 밀고 전역 바람을 세운다.
+## 진공에서는 공기가 없으므로 아무 일도 하지 않는다.
 func apply_wind_brush(center: Vector2, radius: float, direction: Vector2, strength: float) -> int:
+	if in_vacuum:
+		return 0
 	if direction.length_squared() < 1e-6:
 		return 0
 	var dir := direction.normalized()
@@ -235,14 +412,14 @@ func apply_wind_brush(center: Vector2, radius: float, direction: Vector2, streng
 			if moved[i] != 0:
 				continue
 			var m := cells[i]
-			if m != FIRE and m != SMOKE and m != ASH:
+			if m != FIRE and m != SMOKE and m != ASH and m != STEAM:
 				continue
 			# 2칸 밀어 보고, 막혀 있으면 1칸만 민다.
 			var nx := xx + step_x * 2
 			var ny := yy + step_y * 2
 			if nx >= 0 and nx < WIDTH and ny >= 0 and ny < HEIGHT:
 				var j := ny * WIDTH + nx
-				if cells[j] == EMPTY:
+				if cells[j] == EMPTY and solid[j] == 0:
 					_move(i, j)
 					affected += 1
 					continue
@@ -250,7 +427,7 @@ func apply_wind_brush(center: Vector2, radius: float, direction: Vector2, streng
 			ny = yy + step_y
 			if nx >= 0 and nx < WIDTH and ny >= 0 and ny < HEIGHT:
 				var j2 := ny * WIDTH + nx
-				if cells[j2] == EMPTY:
+				if cells[j2] == EMPTY and solid[j2] == 0:
 					_move(i, j2)
 					affected += 1
 	return affected
@@ -260,18 +437,17 @@ func apply_wind_brush(center: Vector2, radius: float, direction: Vector2, streng
 
 func tick() -> void:
 	tick_count += 1
-	if active_count == 0:
-		chunk_active.fill(0)
-		wind *= 0.90
-		if wind.length_squared() < 0.0004:
-			wind = Vector2.ZERO
-		return
+	_thermal_tick()
 	moved.fill(0)
 	chunk_next.fill(0)
-	if powder_count + liquid_count > 0:
-		_tick_pass_down()
-	if gas_count > 0:
-		_tick_pass_up()
+	if active_count > 0:
+		if powder_count + liquid_count > 0:
+			_tick_pass_down()
+		if gas_count > 0:
+			_tick_pass_up()
+	# 열별 액체 표면은 부력 계산용으로 몇 틱에 한 번만 갱신한다.
+	if (tick_count % 6) == 0 and liquid_count > 0 and _has_solid:
+		_refresh_surface()
 	# 다음 틱에는 "이번 틱에 무언가 움직인 청크"만 활성으로 남는다.
 	var tmp := chunk_active
 	chunk_active = chunk_next
@@ -304,10 +480,13 @@ func _tick_pass_down() -> void:
 					if mv[i] != 0:
 						continue
 					var m := cs[i]
-					if m == SAND or m == ASH:
+					if m == EMPTY:
+						continue
+					var kd := int(_kind[m])
+					if kd == M.KIND_POWDER:
 						_update_powder(i, x, y, m)
-					elif m == WATER:
-						_update_water(i, x, y)
+					elif kd == M.KIND_LIQUID:
+						_update_liquid(i, x, y, m)
 
 
 func _tick_pass_up() -> void:
@@ -337,112 +516,119 @@ func _tick_pass_up() -> void:
 						_update_fire(i, x, y)
 					elif m == SMOKE:
 						_update_smoke(i, x, y)
+					elif m == STEAM:
+						_update_steam(i, x, y)
 
 
 func _update_powder(i: int, x: int, y: int, m: int) -> void:
 	var cs := cells
 	if y + 1 < HEIGHT:
 		var below := i + WIDTH
-		var bm := cs[below]
-		if bm == EMPTY:
-			_move(i, below)
+		if solid[below] == 0:
+			var bm := cs[below]
+			if bm == EMPTY:
+				_move(i, below)
+				return
+			var bk := int(_kind[bm])
+			if bk == M.KIND_LIQUID or bk == M.KIND_GAS:
+				# 무거운 가루는 액체·기체 속을 가라앉고, 가벼운 재는 뜬다
+				if _density[m] > _density[bm]:
+					_swap(i, below)
+					return
+		# 대각선 아래
+		var first_right := (_rng.randi() & 1) == 0
+		if first_right:
+			if x < WIDTH - 1 and cs[below + 1] == EMPTY and solid[below + 1] == 0:
+				_move(i, below + 1)
+				return
+			if x > 0 and cs[below - 1] == EMPTY and solid[below - 1] == 0:
+				_move(i, below - 1)
+				return
+		else:
+			if x > 0 and cs[below - 1] == EMPTY and solid[below - 1] == 0:
+				_move(i, below - 1)
+				return
+			if x < WIDTH - 1 and cs[below + 1] == EMPTY and solid[below + 1] == 0:
+				_move(i, below + 1)
+				return
+	if m == GUNPOWDER:
+		chunk_next[int(cell_chunk[i])] = 1
+		_check_powder_heat(i, x, y)
+		if _wind_drift(i, x, y, 1.0):
 			return
-		if bm == WATER or bm == SMOKE:
-			# 모래·재는 물/연기 속을 가라앉는다(교환)
-			if (_rng.randi() & 1) == 0:
+	elif m == ASH:
+		if _wind_drift(i, x, y, 1.0):
+			return
+
+
+func _update_liquid(i: int, x: int, y: int, m: int) -> void:
+	var cs := cells
+	if m == WATER:
+		# 인접한 불을 끄고 함께 증기가 된다
+		if fire_count > 0:
+			if x > 0 and cs[i - 1] == FIRE:
+				_change(i - 1, SMOKE, 60)
+				_change(i, STEAM, 160)
+				return
+			if x < WIDTH - 1 and cs[i + 1] == FIRE:
+				_change(i + 1, SMOKE, 60)
+				_change(i, STEAM, 160)
+				return
+			if y > 0 and cs[i - WIDTH] == FIRE:
+				_change(i - WIDTH, SMOKE, 60)
+				_change(i, STEAM, 160)
+				return
+			if y < HEIGHT - 1 and cs[i + WIDTH] == FIRE:
+				_change(i + WIDTH, SMOKE, 60)
+				_change(i, STEAM, 160)
+				return
+		# 용암과 만나면 돌 + 증기
+		if _lava_neighbor(i, x, y) >= 0:
+			var lj := _lava_neighbor(i, x, y)
+			_change(lj, STONE)
+			_change(i, STEAM, 160)
+			return
+	elif m == LAVA:
+		if _water_neighbor(i, x, y) >= 0:
+			var wj := _water_neighbor(i, x, y)
+			_change(wj, STEAM, 160)
+			_change(i, STONE)
+			return
+	elif m == ACID:
+		chunk_next[int(cell_chunk[i])] = 1
+		_try_corrode(i, x, y)
+
+	# 아래로
+	if y + 1 < HEIGHT:
+		var below := i + WIDTH
+		if solid[below] == 0:
+			var bm := cs[below]
+			if bm == EMPTY:
+				_move(i, below)
+				return
+			var bk := int(_kind[bm])
+			if bk == M.KIND_LIQUID and _density[m] > _density[bm] + 0.05:
+				_swap(i, below)
+				return
+			if bk == M.KIND_GAS:
 				_swap(i, below)
 				return
 		# 대각선 아래
 		var first_right := (_rng.randi() & 1) == 0
 		if first_right:
-			if x < WIDTH - 1 and cs[below + 1] == EMPTY:
+			if x < WIDTH - 1 and cs[below + 1] == EMPTY and solid[below + 1] == 0:
 				_move(i, below + 1)
 				return
-			if x > 0 and cs[below - 1] == EMPTY:
+			if x > 0 and cs[below - 1] == EMPTY and solid[below - 1] == 0:
 				_move(i, below - 1)
 				return
 		else:
-			if x > 0 and cs[below - 1] == EMPTY:
+			if x > 0 and cs[below - 1] == EMPTY and solid[below - 1] == 0:
 				_move(i, below - 1)
 				return
-			if x < WIDTH - 1 and cs[below + 1] == EMPTY:
+			if x < WIDTH - 1 and cs[below + 1] == EMPTY and solid[below + 1] == 0:
 				_move(i, below + 1)
 				return
-	if m == ASH:
-		_wind_drift(i, x, y, 1.0)
-
-
-func _update_water(i: int, x: int, y: int) -> void:
-	var cs := cells
-	# 인접한 불을 끄고 함께 사라진다 (증기 물질 없음 — 1단계 한계)
-	if fire_count > 0:
-		if x > 0 and cs[i - 1] == FIRE:
-			_change(i - 1, EMPTY)
-			_change(i, EMPTY)
-			return
-		if x < WIDTH - 1 and cs[i + 1] == FIRE:
-			_change(i + 1, EMPTY)
-			_change(i, EMPTY)
-			return
-		if y > 0 and cs[i - WIDTH] == FIRE:
-			_change(i - WIDTH, EMPTY)
-			_change(i, EMPTY)
-			return
-		if y < HEIGHT - 1 and cs[i + WIDTH] == FIRE:
-			_change(i + WIDTH, EMPTY)
-			_change(i, EMPTY)
-			return
-
-	# 아래로
-	if y + 1 < HEIGHT:
-		var below := i + WIDTH
-		var bm := cs[below]
-		if bm == EMPTY:
-			_move(i, below)
-			return
-		if bm == SMOKE:
-			_swap(i, below)
-			return
-		# 대각선 아래
-		var first_right := (_rng.randi() & 1) == 0
-		if first_right:
-			if x < WIDTH - 1:
-				var br := below + 1
-				var brc := cs[br]
-				if brc == EMPTY:
-					_move(i, br)
-					return
-				if brc == SMOKE:
-					_swap(i, br)
-					return
-			if x > 0:
-				var bl := below - 1
-				var blc := cs[bl]
-				if blc == EMPTY:
-					_move(i, bl)
-					return
-				if blc == SMOKE:
-					_swap(i, bl)
-					return
-		else:
-			if x > 0:
-				var bl2 := below - 1
-				var bl2c := cs[bl2]
-				if bl2c == EMPTY:
-					_move(i, bl2)
-					return
-				if bl2c == SMOKE:
-					_swap(i, bl2)
-					return
-			if x < WIDTH - 1:
-				var br2 := below + 1
-				var br2c := cs[br2]
-				if br2c == EMPTY:
-					_move(i, br2)
-					return
-				if br2c == SMOKE:
-					_swap(i, br2)
-					return
 	# 옆으로 퍼짐
 	var side_first := 1 if ((_rng.randi() & 1) == 0) else -1
 	for s in range(2):
@@ -451,12 +637,93 @@ func _update_water(i: int, x: int, y: int) -> void:
 		if nx < 0 or nx >= WIDTH:
 			continue
 		var j := i + dir
+		if solid[j] != 0:
+			continue
 		var sm := cs[j]
 		if sm == EMPTY:
 			_move(i, j)
 			return
-		if sm == SMOKE:
+		var sk := int(_kind[sm])
+		if sk == M.KIND_GAS:
 			_swap(i, j)
+			return
+
+
+func _check_powder_heat(i: int, x: int, y: int) -> void:
+	var cs := cells
+	var hot := false
+	if x > 0 and cs[i - 1] == FIRE:
+		hot = true
+	elif x < WIDTH - 1 and cs[i + 1] == FIRE:
+		hot = true
+	elif y > 0 and cs[i - WIDTH] == FIRE:
+		hot = true
+	elif y < HEIGHT - 1 and cs[i + WIDTH] == FIRE:
+		hot = true
+	if not hot and (_lava_neighbor(i, x, y) >= 0 or _hot_solid_neighbor(i, x, y)):
+		hot = true
+	if hot and (_rng.randi() & 7) == 0:
+		explode(x, y, 5)
+
+
+func _hot_solid_neighbor(i: int, x: int, y: int) -> bool:
+	var cs := cells
+	if x > 0 and cs[i - 1] == HEATER and temp[i - 1] > 150.0:
+		return true
+	if x < WIDTH - 1 and cs[i + 1] == HEATER and temp[i + 1] > 150.0:
+		return true
+	if y > 0 and cs[i - WIDTH] == HEATER and temp[i - WIDTH] > 150.0:
+		return true
+	if y < HEIGHT - 1 and cs[i + WIDTH] == HEATER and temp[i + WIDTH] > 150.0:
+		return true
+	return false
+
+
+func _lava_neighbor(i: int, x: int, y: int) -> int:
+	var cs := cells
+	if x > 0 and cs[i - 1] == LAVA:
+		return i - 1
+	if x < WIDTH - 1 and cs[i + 1] == LAVA:
+		return i + 1
+	if y > 0 and cs[i - WIDTH] == LAVA:
+		return i - WIDTH
+	if y < HEIGHT - 1 and cs[i + WIDTH] == LAVA:
+		return i + WIDTH
+	return -1
+
+
+func _water_neighbor(i: int, x: int, y: int) -> int:
+	var cs := cells
+	if x > 0 and cs[i - 1] == WATER:
+		return i - 1
+	if x < WIDTH - 1 and cs[i + 1] == WATER:
+		return i + 1
+	if y > 0 and cs[i - WIDTH] == WATER:
+		return i - WIDTH
+	if y < HEIGHT - 1 and cs[i + WIDTH] == WATER:
+		return i + WIDTH
+	return -1
+
+
+func _try_corrode(i: int, x: int, y: int) -> void:
+	var cs := cells
+	for d in [-1, 1, -WIDTH, WIDTH]:
+		var j: int = i + d
+		if d == -1 and x == 0:
+			continue
+		if d == 1 and x == WIDTH - 1:
+			continue
+		if j < 0 or j >= N:
+			continue
+		var nm := cs[j]
+		if nm == EMPTY:
+			continue
+		if _corrodible[nm] == 0:
+			continue
+		if (_rng.randi() % 100) < 6:
+			_change(j, EMPTY)
+			if (_rng.randi() & 1) == 0:
+				_change(i, SMOKE, 70)
 			return
 
 
@@ -464,19 +731,23 @@ func _update_fire(i: int, x: int, y: int) -> void:
 	var cs := cells
 	# 불은 수명이 있으므로 움직이지 않아도 매 틱 처리해야 한다.
 	chunk_next[int(cell_chunk[i])] = 1
+	if in_vacuum:
+		# 산소가 없으면 바로 꺼진다
+		_change(i, SMOKE, 50)
+		return
 	# 물이 옆에 닿으면 꺼진다 (물 쪽 패스가 놓친 경우의 안전장치)
 	if (x > 0 and cs[i - 1] == WATER) or (x < WIDTH - 1 and cs[i + 1] == WATER) \
 			or (y > 0 and cs[i - WIDTH] == WATER) or (y < HEIGHT - 1 and cs[i + WIDTH] == WATER):
-		_change(i, EMPTY)
+		_change(i, STEAM, 160)
 		return
-	# 주변 나무에 옮겨붙기
-	if x > 0 and cs[i - 1] == WOOD:
+	# 주변 가연물에 옮겨붙기
+	if x > 0:
 		_try_ignite(i - 1)
-	if x < WIDTH - 1 and cs[i + 1] == WOOD:
+	if x < WIDTH - 1:
 		_try_ignite(i + 1)
-	if y > 0 and cs[i - WIDTH] == WOOD:
+	if y > 0:
 		_try_ignite(i - WIDTH)
-	if y < HEIGHT - 1 and cs[i + WIDTH] == WOOD:
+	if y < HEIGHT - 1:
 		_try_ignite(i + WIDTH)
 	# 수명
 	var lf := int(life[i]) - 1
@@ -487,12 +758,14 @@ func _update_fire(i: int, x: int, y: int) -> void:
 			_change(i, ASH, 0)
 		return
 	life[i] = lf
+	temp[i] = 700.0
+	_mark_heat(i)
 	# 불꽃은 제자리에서 타오르다 가끔 위로 오른다
 	var r := _rng.randi() % 100
 	if r < 16 and y > 0:
 		var up := i - WIDTH
 		var um := cs[up]
-		if um == EMPTY:
+		if um == EMPTY and solid[up] == 0:
 			_move(i, up)
 			return
 		if um == SMOKE:
@@ -502,27 +775,63 @@ func _update_fire(i: int, x: int, y: int) -> void:
 		var nx := x + (1 if ((_rng.randi() & 1) == 0) else -1)
 		if nx >= 0 and nx < WIDTH:
 			var j := i - WIDTH + (nx - x)
-			if cs[j] == EMPTY:
+			if cs[j] == EMPTY and solid[j] == 0:
 				_move(i, j)
 				return
 	elif r >= 26 and r < 38:
 		var nx2 := x + (1 if ((_rng.randi() & 1) == 0) else -1)
 		if nx2 >= 0 and nx2 < WIDTH:
 			var j2 := i + (nx2 - x)
-			if cs[j2] == EMPTY:
+			if cs[j2] == EMPTY and solid[j2] == 0:
 				_move(i, j2)
 				return
 	_wind_drift(i, x, y, 0.8)
 
 
 func _try_ignite(n: int) -> void:
-	if (_rng.randi() % 100) < 9:
+	if in_vacuum:
+		return
+	var nm := cells[n]
+	if _flammable[nm] == 0:
+		return
+	if (_rng.randi() % 100) >= 9:
+		return
+	if nm == GUNPOWDER:
+		explode(n % WIDTH, n / WIDTH, 5)
+	else:
 		_change(n, FIRE, 24 + (_rng.randi() % 22))
+
+
+## 화약 폭발: 반경 안의 화약에 연쇄 점화, 가연물은 불, 그 밖은 날린다.
+func explode(cx: int, cy: int, radius: int) -> void:
+	var r2 := radius * radius
+	for yy in range(maxi(0, cy - radius), mini(HEIGHT - 1, cy + radius) + 1):
+		for xx in range(maxi(0, cx - radius), mini(WIDTH - 1, cx + radius) + 1):
+			var dx := xx - cx
+			var dy := yy - cy
+			if dx * dx + dy * dy > r2:
+				continue
+			var j := yy * WIDTH + xx
+			if solid[j] != 0:
+				continue
+			var nm := cells[j]
+			if nm == EMPTY:
+				if (dx * dx + dy * dy) <= (radius * radius) / 3 and (_rng.randi() % 3) == 0:
+					_change(j, FIRE, 20 + (_rng.randi() % 20))
+				continue
+			if nm == GUNPOWDER or _flammable[nm] == 1:
+				_change(j, FIRE, 26 + (_rng.randi() % 24))
+			elif nm == STONE or nm == COPPER or nm == IRON or nm == ALUMINUM or nm == GLASS:
+				pass
+			elif _kind[nm] == M.KIND_LIQUID:
+				_change(j, STEAM, 220)
+			else:
+				_change(j, EMPTY)
+	_change(idx(cx, cy), FIRE, 40)
 
 
 func _update_smoke(i: int, x: int, y: int) -> void:
 	var cs := cells
-	# 연기는 수명이 있으므로 움직이지 않아도 매 틱 처리해야 한다.
 	chunk_next[int(cell_chunk[i])] = 1
 	var lf := int(life[i]) - 1
 	if lf <= 0:
@@ -534,26 +843,64 @@ func _update_smoke(i: int, x: int, y: int) -> void:
 	var r := _rng.randi() % 100
 	if r < 58 and y > 0:
 		var up := i - WIDTH
-		if cs[up] == EMPTY:
+		if cs[up] == EMPTY and solid[up] == 0:
 			_move(i, up)
 			return
 	if r < 78 and y > 0:
 		var nx := x + (1 if ((_rng.randi() & 1) == 0) else -1)
 		if nx >= 0 and nx < WIDTH:
 			var j := i - WIDTH + (nx - x)
-			if cs[j] == EMPTY:
+			if cs[j] == EMPTY and solid[j] == 0:
 				_move(i, j)
 				return
 	if r >= 78:
 		var nx2 := x + (1 if ((_rng.randi() & 1) == 0) else -1)
 		if nx2 >= 0 and nx2 < WIDTH:
 			var j2 := i + (nx2 - x)
-			if cs[j2] == EMPTY:
+			if cs[j2] == EMPTY and solid[j2] == 0:
 				_move(i, j2)
 				return
 
 
+func _update_steam(i: int, x: int, y: int) -> void:
+	var cs := cells
+	chunk_next[int(cell_chunk[i])] = 1
+	var lf := int(life[i]) - 1
+	if lf <= 0:
+		_change(i, WATER)
+		return
+	life[i] = lf
+	# 위로 상승 (물·기름 속에서도 떠오른다)
+	if y > 0:
+		var up := i - WIDTH
+		if solid[up] != 0:
+			pass
+		else:
+			var um := cs[up]
+			if um == EMPTY:
+				_move(i, up)
+				return
+			if um == WATER or um == OIL or um == ACID:
+				_swap(i, up)
+				return
+			if um == SMOKE:
+				_swap(i, up)
+				return
+	if _wind_drift(i, x, y, 1.0):
+		return
+	var r := _rng.randi() % 100
+	if r < 40 and y > 0:
+		var nx := x + (1 if ((_rng.randi() & 1) == 0) else -1)
+		if nx >= 0 and nx < WIDTH:
+			var j := i - WIDTH + (nx - x)
+			if cs[j] == EMPTY and solid[j] == 0:
+				_move(i, j)
+				return
+
+
 func _wind_drift(i: int, x: int, y: int, prob: float) -> bool:
+	if in_vacuum:
+		return false
 	var wl := wind.length()
 	if wl < 0.2:
 		return false
@@ -568,10 +915,174 @@ func _wind_drift(i: int, x: int, y: int, prob: float) -> bool:
 	if nx < 0 or nx >= WIDTH or ny < 0 or ny >= HEIGHT:
 		return false
 	var j := ny * WIDTH + nx
-	if cells[j] != EMPTY:
+	if cells[j] != EMPTY or solid[j] != 0:
 		return false
 	_move(i, j)
 	return true
+
+
+# ---------------------------------------------------------------- 열전도
+
+func _thermal_tick() -> void:
+	_thermal_frame += 1
+	if _thermal_frame % THERMAL_EVERY != 0:
+		return
+	var cs := cells
+	var tp := temp
+	var ha := heat_active
+	var hn := heat_next
+	hn.fill(0)
+	var step := THERMAL_STEP * 0.25
+	var vac := in_vacuum
+	var _peak_temp := AMBIENT
+	var hot: PackedInt32Array = PackedInt32Array()
+	for ci in range(CHUNK_COUNT):
+		if ha[ci] == 0:
+			continue
+		var cx := ci % CHUNKS_X
+		var cy := ci / CHUNKS_X
+		var x0 := cx * CHUNK_W
+		var x1 := x0 + CHUNK_W - 1
+		var y0 := cy * CHUNK_H
+		var y1 := y0 + CHUNK_H - 1
+		var chunk_hot := false
+		for y in range(y0, y1 + 1):
+			var row := y * WIDTH
+			for x in range(x0, x1 + 1):
+				var i := row + x
+				var m := cs[i]
+				if m == EMPTY:
+					continue
+				var t := tp[i]
+				var src := _source[m]
+				if src > 0.0:
+					t = src
+					tp[i] = t
+				# 이웃 4방향 전도: 전도 가중치로 가중 평균을 내고, 물질별 섞임 비율만큼 다가간다.
+				var sum := 0.0
+				var wsum := 0.0
+				var ca := _cond[m]
+				if x > 0:
+					var mn := cs[i - 1]
+					if mn != EMPTY:
+						var w: float = ca if ca < _cond[mn] else _cond[mn]
+						sum += w * tp[i - 1]
+						wsum += w
+					elif not vac:
+						sum += AIR_COOL * AMBIENT
+						wsum += AIR_COOL
+				if x < WIDTH - 1:
+					var mn2 := cs[i + 1]
+					if mn2 != EMPTY:
+						var w2: float = ca if ca < _cond[mn2] else _cond[mn2]
+						sum += w2 * tp[i + 1]
+						wsum += w2
+					elif not vac:
+						sum += AIR_COOL * AMBIENT
+						wsum += AIR_COOL
+				if y > 0:
+					var mn3 := cs[i - WIDTH]
+					if mn3 != EMPTY:
+						var w3: float = ca if ca < _cond[mn3] else _cond[mn3]
+						sum += w3 * tp[i - WIDTH]
+						wsum += w3
+					elif not vac:
+						sum += AIR_COOL * AMBIENT
+						wsum += AIR_COOL
+				if y < HEIGHT - 1:
+					var mn4 := cs[i + WIDTH]
+					if mn4 != EMPTY:
+						var w4: float = ca if ca < _cond[mn4] else _cond[mn4]
+						sum += w4 * tp[i + WIDTH]
+						wsum += w4
+					elif not vac:
+						sum += AIR_COOL * AMBIENT
+						wsum += AIR_COOL
+				var nt := t
+				if wsum > 0.0001:
+					var avg := sum / wsum
+					var f: float = _rate[m] * (wsum if wsum < 1.0 else 1.0)
+					nt = t + (avg - t) * f
+				if nt > 1600.0:
+					nt = 1600.0
+				elif nt < -60.0:
+					nt = -60.0
+				if src > 0.0:
+					tp[i] = src
+				else:
+					tp[i] = nt
+				# 다음 계산에 이 청크(와 이웃)를 남길지 판단
+				if nt > 20.5 or nt < 19.5:
+					chunk_hot = true
+				if nt > _peak_temp:
+					_peak_temp = nt
+				if nt > 90.0 or nt < 2.0:
+					hot.append(i)
+
+				# 상변화·연소 반응
+				if m == WATER:
+					if nt >= 100.0 and (_rng.randi() & 255) < 4:
+						_change(i, STEAM, 150 + (_rng.randi() % 160))
+						continue
+				elif m == ICE:
+					if nt >= 60.0:
+						_change(i, WATER)
+						continue
+				elif m == STEAM:
+					if nt < 70.0 and (_rng.randi() & 31) < 6:
+						_change(i, WATER)
+						continue
+				elif m == LAVA:
+					if src > 0.0:
+						tp[i] = src
+				elif _flammable[m] == 1 and m != FIRE:
+					if not vac and nt > _ignite[m] and (_rng.randi() & 255) < 10:
+						if m == GUNPOWDER:
+							explode(x, y, 5)
+						else:
+							_change(i, FIRE, 24 + (_rng.randi() % 22))
+						continue
+		if chunk_hot:
+			for c in chunk_nbrs[ci]:
+				hn[c] = 1
+	var tmp := heat_active
+	heat_active = heat_next
+	heat_next = tmp
+	heat_chunk_count = 0
+	var ha2 := heat_active
+	for c in range(CHUNK_COUNT):
+		if ha2[c] != 0:
+			heat_chunk_count += 1
+	max_temp = _peak_temp
+	hot_list = hot
+
+
+func _refresh_surface() -> void:
+	var cs := cells
+	var vals: Array = []
+	for x in range(WIDTH):
+		var found := 999
+		for y in range(HEIGHT):
+			if _kind[cs[y * WIDTH + x]] == M.KIND_LIQUID:
+				found = y
+				break
+		col_surface[x] = found
+		if found < 999:
+			vals.append(found)
+	if vals.is_empty():
+		surface_y = 999
+	else:
+		vals.sort()
+		surface_y = vals[vals.size() / 2]
+
+
+func _mark_heat(i: int) -> void:
+	var ci := int(cell_chunk[i])
+	heat_next[ci] = 1
+	heat_active[ci] = 1
+	for c in chunk_nbrs[ci]:
+		heat_next[c] = 1
+		heat_active[c] = 1
 
 
 # ---------------------------------------------------------------- 내부 이동/변경
@@ -581,8 +1092,10 @@ func _move(i: int, j: int) -> void:
 	var lf := life
 	cs[j] = cs[i]
 	lf[j] = lf[i]
+	temp[j] = temp[i]
 	cs[i] = EMPTY
 	lf[i] = 0
+	temp[i] = AMBIENT
 	moved[j] = 1
 	var cc := cell_chunk
 	var cn := chunk_next
@@ -601,6 +1114,8 @@ func _move(i: int, j: int) -> void:
 		for c in chunk_nbrs[cj]:
 			cn[c] = 1
 			ca[c] = 1
+	if _source[cs[j]] > 0.0:
+		_mark_heat(j)
 
 
 func _swap(i: int, j: int) -> void:
@@ -612,6 +1127,9 @@ func _swap(i: int, j: int) -> void:
 	var tl := lf[i]
 	lf[i] = lf[j]
 	lf[j] = tl
+	var tt := temp[i]
+	temp[i] = temp[j]
+	temp[j] = tt
 	moved[j] = 1
 	var cc := cell_chunk
 	var cn := chunk_next
@@ -638,50 +1156,95 @@ func _change(i: int, new_m: int, new_life: int = 0) -> void:
 		life[i] = new_life
 		return
 	if old != EMPTY:
-		active_count -= 1
-		match old:
-			SAND, ASH:
-				powder_count -= 1
-			WATER:
-				liquid_count -= 1
-			FIRE:
-				gas_count -= 1
-				fire_count -= 1
-			SMOKE:
-				gas_count -= 1
-			_:
-				static_count -= 1
+		_count(old, -1)
 	if new_m != EMPTY:
-		active_count += 1
-		match new_m:
-			SAND, ASH:
-				powder_count += 1
-			WATER:
-				liquid_count += 1
-			FIRE:
-				gas_count += 1
-				fire_count += 1
-			SMOKE:
-				gas_count += 1
-			_:
-				static_count += 1
+		_count(new_m, 1)
 	cells[i] = new_m
 	life[i] = new_life
+	if new_m == EMPTY:
+		temp[i] = AMBIENT
 	var ci := int(cell_chunk[i])
 	for c in chunk_nbrs[ci]:
 		chunk_next[c] = 1
 		chunk_active[c] = 1
+	if _source[new_m] > 0.0 or _source[old] > 0.0:
+		_mark_heat(i)
+
+
+func _count(m: int, d: int) -> void:
+	match int(_kind[m]):
+		M.KIND_POWDER:
+			powder_count += d
+			active_count += d
+		M.KIND_LIQUID:
+			liquid_count += d
+			active_count += d
+		M.KIND_GAS:
+			gas_count += d
+			active_count += d
+			if m == FIRE:
+				fire_count += d
+		_:
+			static_count += d
+			active_count += d
 
 
 # ---------------------------------------------------------------- 화면용 RGB 버퍼
 
-## cells[]를 RGB8 버퍼(rgb_buffer)로 바꾼다. ImageTexture 갱신용.
+## cells[] + 온도를 RGB8 버퍼(rgb_buffer)로 바꾼다. ImageTexture 갱신용.
 func update_rgb() -> PackedByteArray:
+	var cs := cells
+	var need_surface := _has_solid
+	if need_surface:
+		col_surface.fill(999)
 	for i in range(N):
-		var m := cells[i]
+		var m := cs[i]
 		var s := int(shade[i]) - 8
 		var o := i * 3
-		rgb_buffer[o] = int(_base_r[m]) + s
-		rgb_buffer[o + 1] = int(_base_g[m]) + s
-		rgb_buffer[o + 2] = int(_base_b[m]) + s
+		var r := int(_base_r[m]) + s
+		var g := int(_base_g[m]) + s
+		var b := int(_base_b[m]) + s
+		if need_surface and _kind[m] == M.KIND_LIQUID:
+			var col := i % WIDTH
+			if col_surface[col] == 999:
+				col_surface[col] = i / WIDTH
+		if r < 0:
+			r = 0
+		elif r > 255:
+			r = 255
+		if g < 0:
+			g = 0
+		elif g > 255:
+			g = 255
+		if b < 0:
+			b = 0
+		elif b > 255:
+			b = 255
+		rgb_buffer[o] = r
+		rgb_buffer[o + 1] = g
+		rgb_buffer[o + 2] = b
+	# 뜨거운/차가운 셀만 따로 덧칠한다 (목록은 열 계산 때 갱신)
+	var tp := temp
+	for k in range(hot_list.size()):
+		var hi := hot_list[k]
+		var o2 := hi * 3
+		var t := tp[hi]
+		if t > 90.0:
+			var glow := int((t - 90.0) * 0.16)
+			if glow > 96:
+				glow = 96
+			var rr := int(rgb_buffer[o2]) + glow
+			var gg := int(rgb_buffer[o2 + 1]) + glow / 3
+			var bb := int(rgb_buffer[o2 + 2]) - glow / 2
+			rgb_buffer[o2] = rr if rr < 255 else 255
+			rgb_buffer[o2 + 1] = gg if gg < 255 else 255
+			rgb_buffer[o2 + 2] = bb if bb > 0 else 0
+		elif t < 2.0:
+			var cold := int((2.0 - t) * 3.0)
+			if cold > 46:
+				cold = 46
+			var rr2 := int(rgb_buffer[o2]) - cold / 3
+			var bb2 := int(rgb_buffer[o2 + 2]) + cold
+			rgb_buffer[o2] = rr2 if rr2 > 0 else 0
+			rgb_buffer[o2 + 2] = bb2 if bb2 < 255 else 255
 	return rgb_buffer

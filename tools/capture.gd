@@ -1,0 +1,127 @@
+extends SceneTree
+## 실제 화면 캡처 (Xvfb + OpenGL). godot --path . -s res://tools/capture.gd
+
+const Materials = preload("res://scripts/sim/materials.gd")
+
+var main: Node = null
+var shot_index := 0
+const OUT_DIR := "res://screenshots"
+
+
+func _initialize() -> void:
+	_run()
+
+
+func _shot(name: String) -> void:
+	main._notice_panel.visible = false
+	await process_frame
+	await process_frame
+	await process_frame
+	var img: Image = root.get_texture().get_image()
+	var path := "%s/%s.png" % [OUT_DIR, name]
+	img.save_png(path)
+	print("SHOT ", PathsName(path), " ", img.get_width(), "x", img.get_height())
+	shot_index += 1
+
+
+func PathsName(p: String) -> String:
+	return ProjectSettings.globalize_path(p)
+
+
+func _wait(seconds: float) -> void:
+	var t0 := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - t0 < int(seconds * 1000.0):
+		await process_frame
+
+
+func _run() -> void:
+	root.content_scale_mode = Window.CONTENT_SCALE_MODE_DISABLED
+	root.size = Vector2i(1280, 720)
+	await process_frame
+	main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	await _wait(0.4)
+
+	# 1. 기본 화면 (원소 탭)
+	main._on_tab_pressed("elements")
+	main._select_tool("mat_%d" % Materials.WATER)
+	await _wait(0.2)
+	main._on_pointer_pressed(Vector2(40, 20))
+	for i in range(20):
+		main._on_pointer_dragged(Vector2(40 + i * 3, 20), Vector2(3, 0))
+	main._on_pointer_released(Vector2(100, 20))
+	main._select_tool("mat_%d" % Materials.SAND)
+	main._on_pointer_pressed(Vector2(70, 30))
+	for i in range(20):
+		main._on_pointer_dragged(Vector2(70, 30 + i * 2), Vector2(0, 2))
+	main._on_pointer_released(Vector2(70, 70))
+	for i in range(60):
+		main._simulate_tick()
+	await _shot("01_ui_elements")
+
+	# 2. 구리 냄비 끓이기
+	main._on_preset_selected(1)
+	for i in range(260):
+		main._simulate_tick()
+	await _shot("02_copper_pot_boiling")
+
+	# 3. 재질 부력 비교
+	main._on_preset_selected(2)
+	await _wait(3.0)
+	await _shot("03_buoyancy")
+
+	# 4. 강체 재질 + 계기판
+	main._on_preset_selected(2)
+	await _wait(2.0)
+	main._on_tab_pressed("rigid")
+	main._select_tool("pick")
+	var bodies: Array = main.rigid.get_bodies()
+	if bodies.size() > 0:
+		main._on_pointer_pressed(bodies[0].position)
+		main._on_pointer_released(bodies[0].position)
+	await _wait(0.4)
+	await _shot("04_rigid_material_panel")
+
+	# 5. 진공에서 불이 꺼짐
+	main._on_preset_selected(3)
+	for i in range(12):
+		main._simulate_tick()
+	await _shot("05_vacuum_fire")
+
+	# 6. 금속 탭 + 열전도 (히터 위 구리 막대)
+	main._on_preset_selected(0)
+	main._select_medium(2, false)
+	main.grid.clear()
+	main.rigid.clear_all()
+	main._on_tab_pressed("metals")
+	main._select_tool("mat_%d" % Materials.COPPER)
+	main._on_pointer_pressed(Vector2(60, 90))
+	for i in range(10):
+		main._on_pointer_dragged(Vector2(60 + i * 4, 90), Vector2(4, 0))
+	main._on_pointer_released(Vector2(100, 90))
+	main._select_tool("mat_%d" % Materials.HEATER)
+	main._on_pointer_pressed(Vector2(58, 91))
+	main._on_pointer_released(Vector2(58, 91))
+	for i in range(120):
+		main._simulate_tick()
+	await _shot("06_heat_conduction")
+
+	# 7. 세로 화면
+	root.size = Vector2i(720, 1280)
+	main.size = Vector2(720, 1280)
+	main._apply_layout()
+	main._on_preset_selected(1)
+	for i in range(200):
+		main._simulate_tick()
+	await _wait(0.5)
+	for b in main._tool_grid.get_children():
+		print("DBG btn ", b.text, " min=", b.get_combined_minimum_size(), " theme_min=", b.get_theme_font("font").get_string_size(b.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 14))
+	print("DBG tab ", main._tab_buttons["elements"].get_combined_minimum_size())
+	print("DBG side=", main._side_slot.get_combined_minimum_size(), " bottom=", main._bottom_slot.get_combined_minimum_size(), " palette_min=", main._palette_panel.get_combined_minimum_size(), " scroll_min=", main._tool_scroll.get_combined_minimum_size(), " grid_min=", main._tool_grid.get_combined_minimum_size())
+	print("DBG main.size=", main.size, " root=", root.size, " palette=", main._palette_panel.size, " toolscroll=", main._tool_scroll.size, " grid=", main._tool_grid.size)
+	await _shot("07_portrait_pot")
+
+	print("DONE shots=", shot_index)
+	quit(0)

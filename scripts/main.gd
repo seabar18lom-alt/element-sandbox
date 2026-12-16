@@ -1,6 +1,9 @@
 extends Control
-## Sandbox Lab — 1단계 실측 빌드의 메인 화면.
-## 왼쪽: 탭(원소/기계)·도구·붓 크기 / 가운데: 실험 캔버스 + 계기판 / 아래: 재생·배속·매질·프리셋.
+## Sandbox Lab — alpha.2 메인 화면.
+## 위: 제목·HUD / 왼쪽(가로) 또는 아래(세로): 카테고리 팔레트 / 가운데: 실험 캔버스 / 아래: 재생·배속·매질·프리셋.
+##
+## alpha.2에서 늘어난 원소·재질을 4개 카테고리 탭(원소 / 금속·고체 / 도구·강체 / 매질)으로 나눠
+## 엄지 터치 영역을 유지한다. 세로 화면에서는 팔레트가 캔버스 아래로 내려간다.
 
 const Materials = preload("res://scripts/sim/materials.gd")
 const CAGrid = preload("res://scripts/sim/ca_grid.gd")
@@ -13,11 +16,18 @@ const ThemeBuilder = preload("res://scripts/ui/theme_builder.gd")
 const CA_W := 160
 const CA_H := 120
 const TICK_HZ := 30.0
-const VERSION_TEXT := "v0.1.0-alpha.1"
+const VERSION_TEXT := "v0.1.0-alpha.2"
 const BRUSH_SIZES := [3.0, 6.0, 11.0]
 const BRUSH_NAMES := ["작게", "보통", "크게"]
 const BOX_SIZE := Vector2(12.0, 8.0)
 const BALL_RADIUS := 5.0
+
+const PRESET_NAMES := [
+	"깃털 vs 쇠공",
+	"구리 냄비 끓이기",
+	"재질 부력 비교",
+	"진공에서는 불이 꺼짐",
+]
 
 # 모델
 var grid: CAGrid
@@ -30,11 +40,12 @@ var _font_regular: Font
 var _font_bold: Font
 
 var _tool_defs: Dictionary = {}
-var _tool_ids_by_tab: Dictionary = {"elements": [], "machines": []}
-var _current_tool := "mat_sand"
-var _current_material := 1
+var _tool_ids_by_tab: Dictionary = {}
+var _current_tool := "mat_1"
+var _current_material := Materials.SAND
 var _tab := "elements"
 var _brush_index := 1
+var _rigid_material := RigidWorld.WOOD
 
 var paused := false
 var speed := 1.0
@@ -48,6 +59,7 @@ var _grab_offset := Vector2.ZERO
 var _last_stroke_world := Vector2.ZERO
 var _floor_start := Vector2.ZERO
 var _floor_end := Vector2.ZERO
+var _is_portrait := false
 
 # UI 참조
 var _hud_label: Label
@@ -60,19 +72,32 @@ var _notice_panel: PanelContainer
 var _notice_label: Label
 var _notice_timer: Timer
 var _tool_grid: GridContainer
+var _tool_scroll: ScrollContainer
+var _palette_panel: PanelContainer
+var _side_slot: Control
+var _bottom_slot: VBoxContainer
 var _tab_buttons: Dictionary = {}
 var _tool_buttons: Dictionary = {}
 var _brush_buttons: Array[Button] = []
 var _speed_buttons: Dictionary = {}
 var _medium_buttons: Array[Button] = []
-var _preset_button: Button
+var _material_buttons: Array[Button] = []
+var _mat_section: VBoxContainer
+var _ver_label: Label
+var _fit_button: Button
+var _compact_hud := false
+var _preset_option: OptionButton
 var _tool_group: ButtonGroup
 
 
 func _ready() -> void:
 	_font_regular = load("res://assets/fonts/NanumGothic-Regular.ttf")
 	_font_bold = load("res://assets/fonts/NanumGothic-Bold.ttf")
-	theme = ThemeBuilder.build(_font_regular, _font_bold)
+	var th := ThemeBuilder.build(_font_regular, _font_bold)
+	th.set_stylebox("panel", "PopupMenu", ThemeBuilder.make_box(ThemeBuilder.COL_PANEL, Color(0.28, 0.34, 0.47), 8, 6, 6))
+	th.set_color("font_color", "PopupMenu", ThemeBuilder.COL_TEXT)
+	th.set_font_size("font_size", "PopupMenu", 17)
+	theme = th
 	_build_tool_defs()
 
 	grid = CAGrid.new()
@@ -83,13 +108,16 @@ func _ready() -> void:
 	rigid = RigidWorld.new()
 	rigid.name = "RigidWorld"
 	add_child(rigid)
+	rigid.set_grid(grid)
 	rigid.set_medium(_medium_level)
 
 	_build_ui()
 	_rebuild_tool_grid()
 	_sync_tool_buttons()
-	_select_tool("mat_sand")
-	_show_notice("왼쪽에서 도구를 고르고 캔버스를 드래그해 보세요. 두 손가락으로 확대·이동할 수 있어요.")
+	_select_tool("mat_1")
+	_select_medium(Medium.Level.NORMAL, false)
+	_apply_layout()
+	_show_notice("팔레트 탭에서 원소·금속·강체를 고르고 캔버스를 드래그해 보세요. 두 손가락으로 확대·이동할 수 있어요.")
 	set_process(true)
 
 
@@ -99,24 +127,40 @@ func _exit_tree() -> void:
 
 
 func _build_tool_defs() -> void:
-	_tool_defs = {
-		"mat_sand": {"id": "mat_sand", "label": "모래", "material": Materials.SAND, "hint": "드래그하면 모래가 쏟아져 쌓입니다."},
-		"mat_water": {"id": "mat_water", "label": "물", "material": Materials.WATER, "hint": "물은 아래로 흐르고 옆으로 퍼집니다. 불 옆에 닿으면 불을 끄고 함께 사라집니다."},
-		"mat_stone": {"id": "mat_stone", "label": "돌", "material": Materials.STONE, "hint": "움직이지 않는 벽입니다. 칠해 두면 입자가 막힙니다."},
-		"mat_wood": {"id": "mat_wood", "label": "나무", "material": Materials.WOOD, "hint": "불이 닿으면 옮겨붙어 연기와 재를 남깁니다."},
-		"mat_fire": {"id": "mat_fire", "label": "불", "material": Materials.FIRE, "hint": "나무를 태우고 잠시 뒤 연기나 재가 됩니다."},
-		"mat_smoke": {"id": "mat_smoke", "label": "연기", "material": Materials.SMOKE, "hint": "위로 떠오르며 바람에 밀립니다."},
-		"mat_ash": {"id": "mat_ash", "label": "재", "material": Materials.ASH, "hint": "가볍게 떨어지고 바람에 날립니다."},
-		"wind": {"id": "wind", "label": "바람", "hint": "드래그한 방향으로 연기·재·불을 밀어냅니다."},
-		"erase": {"id": "erase", "label": "지우개", "hint": "드래그한 부분의 입자를 지웁니다."},
-		"box": {"id": "box", "label": "상자", "hint": "탭한 곳에 상자를 놓습니다. 집기 도구로 끌어 옮길 수 있습니다."},
-		"ball": {"id": "ball", "label": "공", "hint": "탭한 곳에 공(원)을 놓습니다. 굴러가고 튈 수 있습니다."},
-		"floor": {"id": "floor", "label": "바닥", "hint": "가로로 드래그해 움직이지 않는 발판을 만듭니다."},
-		"pick": {"id": "pick", "label": "집기·선택", "hint": "물체를 탭하면 계기판이 뜨고, 끌면 옮길 수 있습니다."},
-	}
+	_tool_defs = {}
+	var element_ids: Array = []
+	for m in Materials.palette_list("element"):
+		var id := "mat_%d" % m
+		_tool_defs[id] = {
+			"id": id, "label": Materials.NAMES[m], "kind": "material",
+			"material": m, "hint": "%s — %s" % [Materials.NAMES[m], Materials.SHORT_DESC[m]],
+		}
+		element_ids.append(id)
+	var metal_ids: Array = []
+	for m in Materials.palette_list("metal"):
+		var id2 := "mat_%d" % m
+		_tool_defs[id2] = {
+			"id": id2, "label": Materials.NAMES[m], "kind": "material",
+			"material": m, "hint": "%s — %s" % [Materials.NAMES[m], Materials.SHORT_DESC[m]],
+		}
+		metal_ids.append(id2)
+	_tool_defs["box"] = {"id": "box", "label": "상자", "kind": "tool", "hint": "탭한 곳에 상자를 놓습니다. 아래 재질 버튼으로 나무·철·구리 등을 고릅니다."}
+	_tool_defs["ball"] = {"id": "ball", "label": "공", "kind": "tool", "hint": "탭한 곳에 공을 놓습니다. 물에 뜨는지 재질별로 비교해 보세요."}
+	_tool_defs["floor"] = {"id": "floor", "label": "바닥", "kind": "tool", "hint": "가로로 드래그해 움직이지 않는 발판을 만듭니다. 재질은 아래에서 고릅니다."}
+	_tool_defs["pick"] = {"id": "pick", "label": "집기·선택", "kind": "tool", "hint": "물체를 탭하면 계기판이 뜨고, 끌면 옮길 수 있습니다. 재질 버튼으로 재질도 바꿉니다."}
+	_tool_defs["erase"] = {"id": "erase", "label": "지우개", "kind": "tool", "hint": "드래그한 부분의 입자를 지웁니다."}
+	_tool_defs["wind"] = {"id": "wind", "label": "바람", "kind": "tool", "hint": "드래그한 방향으로 연기·재·불·증기를 밀어냅니다. 진공에서는 작동하지 않습니다."}
+	for i in range(4):
+		var mid := "med_%d" % i
+		_tool_defs[mid] = {
+			"id": mid, "label": Medium.SHORT_NAMES[i], "kind": "medium", "medium": i,
+			"hint": "%s — %s" % [Medium.NAMES[i], Medium.DESCRIPTIONS[i]],
+		}
 	_tool_ids_by_tab = {
-		"elements": ["mat_sand", "mat_water", "mat_stone", "mat_wood", "mat_fire", "mat_smoke", "mat_ash", "wind", "erase"],
-		"machines": ["box", "ball", "floor", "pick"],
+		"elements": element_ids,
+		"metals": metal_ids,
+		"rigid": ["box", "ball", "floor", "pick", "erase", "wind"],
+		"medium": ["med_0", "med_1", "med_2", "med_3"],
 	}
 
 
@@ -141,15 +185,35 @@ func _build_ui() -> void:
 	center.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	center.add_theme_constant_override("separation", 0)
 	root_vbox.add_child(center)
-	center.add_child(_build_left_panel())
-	center.add_child(_build_canvas_holder())
+
+	_side_slot = VBoxContainer.new()
+	_side_slot.custom_minimum_size = Vector2(268, 0)
+	_side_slot.add_theme_constant_override("separation", 0)
+	center.add_child(_side_slot)
+
+	var center_col := VBoxContainer.new()
+	center_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	center_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	center_col.add_theme_constant_override("separation", 0)
+	center.add_child(center_col)
+	center_col.add_child(_build_canvas_holder())
+
+	_bottom_slot = VBoxContainer.new()
+	_bottom_slot.custom_minimum_size = Vector2(0, 0)
+	_bottom_slot.add_theme_constant_override("separation", 0)
+	center_col.add_child(_bottom_slot)
+
+	_palette_panel = _build_palette_panel()
+	_palette_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_side_slot.add_child(_palette_panel)
 
 	root_vbox.add_child(_build_bottom_bar())
+	resized.connect(_apply_layout)
 
 
 func _build_top_bar() -> PanelContainer:
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(0, 54)
+	panel.custom_minimum_size = Vector2(0, 50)
 	var sb := ThemeBuilder.make_box(ThemeBuilder.COL_PANEL, Color(0.15, 0.18, 0.26), 0, 14, 4)
 	sb.border_width_top = 0
 	sb.border_width_left = 0
@@ -168,25 +232,26 @@ func _build_top_bar() -> PanelContainer:
 	title.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	hb.add_child(title)
 
-	var ver := Label.new()
-	ver.text = VERSION_TEXT
-	ver.add_theme_font_size_override("font_size", 13)
-	ver.add_theme_color_override("font_color", Color(0.55, 0.60, 0.70))
-	ver.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	hb.add_child(ver)
+	_ver_label = Label.new()
+	_ver_label.text = VERSION_TEXT
+	_ver_label.add_theme_font_size_override("font_size", 13)
+	_ver_label.add_theme_color_override("font_color", Color(0.55, 0.60, 0.70))
+	_ver_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	hb.add_child(_ver_label)
 
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hb.add_child(spacer)
 
 	_hud_label = Label.new()
-	_hud_label.text = "FPS --  |  CA 틱 -- ms  |  입자 0  |  매질 보통"
-	_hud_label.add_theme_font_size_override("font_size", 16)
+	_hud_label.text = "FPS --  |  CA 틱 -- ms  |  입자 0  |  매질 보통  |  최고 20°C"
+	_hud_label.add_theme_font_size_override("font_size", 15)
 	_hud_label.add_theme_color_override("font_color", Color(0.82, 0.88, 0.96))
 	_hud_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	hb.add_child(_hud_label)
 
 	var fit_btn := Button.new()
+	_fit_button = fit_btn
 	fit_btn.text = "화면 맞춤"
 	fit_btn.focus_mode = Control.FOCUS_NONE
 	fit_btn.custom_minimum_size = Vector2(92, 40)
@@ -196,9 +261,9 @@ func _build_top_bar() -> PanelContainer:
 	return panel
 
 
-func _build_left_panel() -> PanelContainer:
+func _build_palette_panel() -> PanelContainer:
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(238, 0)
+	panel.custom_minimum_size = Vector2(268, 0)
 	var sb := ThemeBuilder.make_box(ThemeBuilder.COL_PANEL, Color(0.15, 0.18, 0.26), 0, 0, 0)
 	sb.border_width_top = 0
 	sb.border_width_left = 0
@@ -207,51 +272,64 @@ func _build_left_panel() -> PanelContainer:
 	panel.add_theme_stylebox_override("panel", sb)
 
 	var margin := MarginContainer.new()
-	margin.add_theme_constant_override("margin_left", 10)
-	margin.add_theme_constant_override("margin_right", 10)
-	margin.add_theme_constant_override("margin_top", 8)
-	margin.add_theme_constant_override("margin_bottom", 8)
+	margin.add_theme_constant_override("margin_left", 8)
+	margin.add_theme_constant_override("margin_right", 8)
+	margin.add_theme_constant_override("margin_top", 6)
+	margin.add_theme_constant_override("margin_bottom", 6)
 	panel.add_child(margin)
 
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 8)
+	vbox.add_theme_constant_override("separation", 6)
 	margin.add_child(vbox)
 
-	# 탭
-	var tab_row := HBoxContainer.new()
-	tab_row.add_theme_constant_override("separation", 6)
-	vbox.add_child(tab_row)
+	# 카테고리 탭 (2×2)
+	var tab_grid := GridContainer.new()
+	tab_grid.columns = 2
+	tab_grid.add_theme_constant_override("h_separation", 5)
+	tab_grid.add_theme_constant_override("v_separation", 5)
+	vbox.add_child(tab_grid)
 	var tab_group := ButtonGroup.new()
-	for entry in [["elements", "원소"], ["machines", "기계"]]:
+	for entry in [
+		["elements", "원소"], ["metals", "금속"],
+		["rigid", "강체·도구"], ["medium", "매질"],
+	]:
 		var b := Button.new()
 		b.text = entry[1]
 		b.toggle_mode = true
 		b.button_group = tab_group
 		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size = Vector2(0, 46)
+		b.custom_minimum_size = Vector2(0, 40)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.add_theme_font_size_override("font_size", 14)
 		b.pressed.connect(_on_tab_pressed.bind(entry[0]))
-		tab_row.add_child(b)
+		tab_grid.add_child(b)
 		_tab_buttons[entry[0]] = b
 	_tab_buttons["elements"].button_pressed = true
 
-	# 도구 그리드
+	# 도구 그리드 (스크롤)
+	_tool_scroll = ScrollContainer.new()
+	_tool_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_tool_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_tool_scroll.custom_minimum_size = Vector2(0, 120)
+	vbox.add_child(_tool_scroll)
+
 	_tool_grid = GridContainer.new()
 	_tool_grid.columns = 2
-	_tool_grid.add_theme_constant_override("h_separation", 6)
-	_tool_grid.add_theme_constant_override("v_separation", 6)
-	vbox.add_child(_tool_grid)
+	_tool_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_tool_grid.add_theme_constant_override("h_separation", 5)
+	_tool_grid.add_theme_constant_override("v_separation", 5)
+	_tool_scroll.add_child(_tool_grid)
 	_tool_group = ButtonGroup.new()
 
 	# 붓 크기
 	var brush_label := Label.new()
 	brush_label.text = "붓 크기"
-	brush_label.add_theme_font_size_override("font_size", 14)
+	brush_label.add_theme_font_size_override("font_size", 13)
 	brush_label.add_theme_color_override("font_color", ThemeBuilder.COL_MUTED)
 	vbox.add_child(brush_label)
 
 	var brush_row := HBoxContainer.new()
-	brush_row.add_theme_constant_override("separation", 6)
+	brush_row.add_theme_constant_override("separation", 5)
 	vbox.add_child(brush_row)
 	var brush_group := ButtonGroup.new()
 	for i in range(BRUSH_SIZES.size()):
@@ -260,24 +338,61 @@ func _build_left_panel() -> PanelContainer:
 		bb.toggle_mode = true
 		bb.button_group = brush_group
 		bb.focus_mode = Control.FOCUS_NONE
-		bb.custom_minimum_size = Vector2(0, 40)
+		bb.custom_minimum_size = Vector2(0, 38)
 		bb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		bb.add_theme_font_size_override("font_size", 14)
+		bb.add_theme_font_size_override("font_size", 13)
 		bb.pressed.connect(_on_brush_size_pressed.bind(i))
 		brush_row.add_child(bb)
 		_brush_buttons.append(bb)
 	_brush_buttons[_brush_index].button_pressed = true
 
-	var spacer := Control.new()
-	spacer.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	vbox.add_child(spacer)
+	# 강체 재질
+	_mat_section = VBoxContainer.new()
+	_mat_section.add_theme_constant_override("separation", 4)
+	_mat_section.visible = false
+	vbox.add_child(_mat_section)
+	var mat_label := Label.new()
+	mat_label.text = "강체 재질"
+	mat_label.add_theme_font_size_override("font_size", 13)
+	mat_label.add_theme_color_override("font_color", ThemeBuilder.COL_MUTED)
+	_mat_section.add_child(mat_label)
+
+	var mat_grid := GridContainer.new()
+	mat_grid.columns = 4
+	mat_grid.add_theme_constant_override("h_separation", 4)
+	mat_grid.add_theme_constant_override("v_separation", 4)
+	_mat_section.add_child(mat_grid)
+	var mat_group := ButtonGroup.new()
+	for m in range(RigidWorld.MAT_COUNT):
+		var mb := Button.new()
+		mb.text = RigidWorld.MAT_NAMES[m]
+		mb.toggle_mode = true
+		mb.button_group = mat_group
+		mb.focus_mode = Control.FOCUS_NONE
+		mb.custom_minimum_size = Vector2(0, 38)
+		mb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		mb.add_theme_font_size_override("font_size", 13)
+		mb.icon = _make_swatch(RigidWorld.MAT_COLORS[m])
+		mb.add_theme_constant_override("icon_max_width", 14)
+		mb.pressed.connect(_on_rigid_material_pressed.bind(m))
+		mat_grid.add_child(mb)
+		_material_buttons.append(mb)
+	_material_buttons[_rigid_material].button_pressed = true
+
+	var floor_btn := Button.new()
+	floor_btn.text = "바닥 전체 재질 바꾸기"
+	floor_btn.focus_mode = Control.FOCUS_NONE
+	floor_btn.custom_minimum_size = Vector2(0, 36)
+	floor_btn.add_theme_font_size_override("font_size", 13)
+	floor_btn.pressed.connect(_on_floor_material_pressed)
+	_mat_section.add_child(floor_btn)
 
 	_hint_label = Label.new()
 	_hint_label.text = ""
 	_hint_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_hint_label.add_theme_font_size_override("font_size", 14)
+	_hint_label.add_theme_font_size_override("font_size", 13)
 	_hint_label.add_theme_color_override("font_color", ThemeBuilder.COL_MUTED)
-	_hint_label.custom_minimum_size = Vector2(0, 64)
+	_hint_label.custom_minimum_size = Vector2(0, 52)
 	vbox.add_child(_hint_label)
 	return panel
 
@@ -287,7 +402,7 @@ func _build_canvas_holder() -> Control:
 	_canvas_holder.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_canvas_holder.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_canvas_holder.clip_contents = true
-	_canvas_holder.custom_minimum_size = Vector2(360, 300)
+	_canvas_holder.custom_minimum_size = Vector2(320, 260)
 
 	_canvas = CanvasViewScript.new()
 	_canvas.rigid_world = rigid
@@ -350,7 +465,7 @@ func _build_canvas_holder() -> Control:
 	_energy_panel.offset_left = -304.0
 	_energy_panel.offset_right = -10.0
 	_energy_panel.offset_top = 10.0
-	_energy_panel.offset_bottom = 258.0
+	_energy_panel.offset_bottom = 268.0
 	_energy_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
 	_energy_panel.visible = false
 	_energy_panel.close_requested.connect(_on_energy_close)
@@ -359,28 +474,31 @@ func _build_canvas_holder() -> Control:
 
 func _build_bottom_bar() -> PanelContainer:
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(0, 62)
-	var sb := ThemeBuilder.make_box(ThemeBuilder.COL_PANEL, Color(0.15, 0.18, 0.26), 0, 12, 6)
+	panel.custom_minimum_size = Vector2(0, 56)
+	var sb := ThemeBuilder.make_box(ThemeBuilder.COL_PANEL, Color(0.15, 0.18, 0.26), 0, 10, 5)
 	sb.border_width_left = 0
 	sb.border_width_right = 0
 	sb.border_width_bottom = 0
 	sb.border_width_top = 1
 	panel.add_theme_stylebox_override("panel", sb)
-	var hb := HBoxContainer.new()
-	hb.add_theme_constant_override("separation", 8)
+	var hb := HFlowContainer.new()
+	hb.add_theme_constant_override("h_separation", 6)
+	hb.add_theme_constant_override("v_separation", 4)
 	panel.add_child(hb)
 
 	_pause_button = Button.new()
 	_pause_button.text = "일시정지"
 	_pause_button.focus_mode = Control.FOCUS_NONE
-	_pause_button.custom_minimum_size = Vector2(100, 46)
+	_pause_button.custom_minimum_size = Vector2(86, 44)
+	_pause_button.add_theme_font_size_override("font_size", 15)
 	_pause_button.pressed.connect(_on_pause_pressed)
 	hb.add_child(_pause_button)
 
 	var step_btn := Button.new()
 	step_btn.text = "한 틱"
 	step_btn.focus_mode = Control.FOCUS_NONE
-	step_btn.custom_minimum_size = Vector2(76, 46)
+	step_btn.custom_minimum_size = Vector2(62, 44)
+	step_btn.add_theme_font_size_override("font_size", 15)
 	step_btn.pressed.connect(_on_step_pressed)
 	hb.add_child(step_btn)
 
@@ -393,8 +511,8 @@ func _build_bottom_bar() -> PanelContainer:
 		b.toggle_mode = true
 		b.button_group = speed_group
 		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size = Vector2(58, 44)
-		b.add_theme_font_size_override("font_size", 15)
+		b.custom_minimum_size = Vector2(48, 42)
+		b.add_theme_font_size_override("font_size", 14)
 		b.pressed.connect(_on_speed_pressed.bind(entry[0]))
 		hb.add_child(b)
 		_speed_buttons[entry[0]] = b
@@ -404,36 +522,41 @@ func _build_bottom_bar() -> PanelContainer:
 
 	var ml := Label.new()
 	ml.text = "매질"
-	ml.add_theme_font_size_override("font_size", 15)
+	ml.add_theme_font_size_override("font_size", 14)
 	ml.add_theme_color_override("font_color", ThemeBuilder.COL_MUTED)
 	ml.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	hb.add_child(ml)
 
 	var med_group := ButtonGroup.new()
-	var widths := [58.0, 86.0, 62.0, 86.0]
+	var widths := [48.0, 66.0, 50.0, 66.0]
 	for i in range(4):
-		var b := Button.new()
-		b.text = Medium.NAMES[i]
-		b.toggle_mode = true
-		b.button_group = med_group
-		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size = Vector2(widths[i], 44)
-		b.add_theme_font_size_override("font_size", 15)
-		b.pressed.connect(_on_medium_pressed.bind(i))
-		hb.add_child(b)
-		_medium_buttons.append(b)
+		var b2 := Button.new()
+		b2.text = Medium.SHORT_NAMES[i]
+		b2.toggle_mode = true
+		b2.button_group = med_group
+		b2.focus_mode = Control.FOCUS_NONE
+		b2.custom_minimum_size = Vector2(widths[i], 42)
+		b2.add_theme_font_size_override("font_size", 13)
+		b2.pressed.connect(_on_medium_pressed.bind(i))
+		hb.add_child(b2)
+		_medium_buttons.append(b2)
 	_medium_buttons[_medium_level].button_pressed = true
 
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	hb.add_child(spacer)
+	var pl := Label.new()
+	pl.text = "프리셋"
+	pl.add_theme_font_size_override("font_size", 14)
+	pl.add_theme_color_override("font_color", ThemeBuilder.COL_MUTED)
+	pl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	hb.add_child(pl)
 
-	_preset_button = Button.new()
-	_preset_button.text = "깃털 vs 쇠공"
-	_preset_button.focus_mode = Control.FOCUS_NONE
-	_preset_button.custom_minimum_size = Vector2(150, 46)
-	_preset_button.pressed.connect(_on_preset_pressed)
-	hb.add_child(_preset_button)
+	_preset_option = OptionButton.new()
+	_preset_option.focus_mode = Control.FOCUS_NONE
+	_preset_option.custom_minimum_size = Vector2(172, 44)
+	_preset_option.add_theme_font_size_override("font_size", 14)
+	for n in PRESET_NAMES:
+		_preset_option.add_item(n)
+	_preset_option.item_selected.connect(_on_preset_selected)
+	hb.add_child(_preset_option)
 	return panel
 
 
@@ -461,18 +584,21 @@ func _rebuild_tool_grid() -> void:
 		b.toggle_mode = true
 		b.button_group = _tool_group
 		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size = Vector2(0, 52)
+		b.custom_minimum_size = Vector2(0, 44)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		b.add_theme_font_size_override("font_size", 16)
-		if def.has("material") and int(def.material) != 0:
+		b.add_theme_font_size_override("font_size", 14)
+		if def.kind == "material":
 			b.icon = _make_swatch(Materials.COLORS[int(def.material)])
-			b.add_theme_constant_override("icon_max_width", 18)
+			b.add_theme_constant_override("icon_max_width", 16)
 		elif id == "erase":
 			b.icon = _make_swatch(Color(0.30, 0.33, 0.40))
-			b.add_theme_constant_override("icon_max_width", 18)
+			b.add_theme_constant_override("icon_max_width", 16)
 		elif id == "wind":
 			b.icon = _make_swatch(Color(0.62, 0.80, 0.96))
-			b.add_theme_constant_override("icon_max_width", 18)
+			b.add_theme_constant_override("icon_max_width", 16)
+		elif def.kind == "medium":
+			b.icon = _make_swatch(Color(0.55, 0.72, 0.95).darkened(0.25 * float(int(def.medium))))
+			b.add_theme_constant_override("icon_max_width", 16)
 		b.pressed.connect(_select_tool.bind(id))
 		_tool_grid.add_child(b)
 		_tool_buttons[id] = b
@@ -484,11 +610,44 @@ func _sync_tool_buttons() -> void:
 		b.button_pressed = (id == _current_tool)
 
 
+# ---------------------------------------------------------------- 레이아웃
+
+func _apply_layout() -> void:
+	if size.x <= 0.0 or _palette_panel == null:
+		return
+	var portrait: bool = size.x < size.y * 1.05
+	var want: Node = _bottom_slot if portrait else _side_slot
+	if _palette_panel.get_parent() != want:
+		_palette_panel.reparent(want, false)
+	_is_portrait = portrait
+	_compact_hud = portrait
+	if _ver_label != null:
+		_ver_label.visible = not portrait
+	if portrait:
+		_palette_panel.custom_minimum_size = Vector2(0, 296)
+		_side_slot.custom_minimum_size = Vector2(0, 0)
+		_side_slot.visible = false
+		_tool_grid.columns = 4
+		_tool_scroll.custom_minimum_size = Vector2(0, 148)
+	else:
+		_palette_panel.custom_minimum_size = Vector2(268, 0)
+		_side_slot.custom_minimum_size = Vector2(268, 0)
+		_side_slot.visible = true
+		_tool_grid.columns = 2
+		_tool_scroll.custom_minimum_size = Vector2(0, 120)
+	if _canvas != null:
+		_canvas.queue_redraw()
+
+
 # ---------------------------------------------------------------- UI 동작
 
 func _on_tab_pressed(tab: String) -> void:
 	_tab = tab
+	if _mat_section != null:
+		_mat_section.visible = (tab == "rigid")
 	_rebuild_tool_grid()
+	if _tab_buttons.has(tab):
+		_tab_buttons[tab].button_pressed = true
 	if not _tool_ids_by_tab[tab].has(_current_tool):
 		_select_tool(_tool_ids_by_tab[tab][0])
 	else:
@@ -500,7 +659,10 @@ func _select_tool(id: String) -> void:
 		return
 	var def: Dictionary = _tool_defs[id]
 	_current_tool = id
-	_current_material = int(def.get("material", 0))
+	if def.kind == "material":
+		_current_material = int(def.material)
+	elif def.kind == "medium":
+		_select_medium(int(def.medium), true)
 	_sync_tool_buttons()
 	_hint_label.text = String(def.hint)
 	if _canvas != null:
@@ -545,13 +707,42 @@ func _select_medium(level: int, announce: bool) -> void:
 	_medium_level = clampi(level, 0, 3)
 	if rigid != null:
 		rigid.set_medium(_medium_level)
+	if grid != null:
+		grid.set_vacuum(_medium_level == Medium.Level.VACUUM)
 	for i in range(_medium_buttons.size()):
 		_medium_buttons[i].button_pressed = (i == _medium_level)
+	var mid := "med_%d" % _medium_level
+	if _tool_buttons.has(mid):
+		_tool_buttons[mid].button_pressed = true
 	if announce:
 		_show_notice("매질: %s — %s" % [Medium.NAMES[_medium_level], Medium.DESCRIPTIONS[_medium_level]])
 
 
+func _on_rigid_material_pressed(m: int) -> void:
+	_rigid_material = m
+	for i in range(_material_buttons.size()):
+		_material_buttons[i].button_pressed = (i == m)
+	if _selected_body != null and is_instance_valid(_selected_body):
+		rigid.set_body_material(_selected_body, m)
+		_show_notice("선택한 물체를 %s 재질로 바꿨습니다." % RigidWorld.MAT_NAMES[m])
+	else:
+		_show_notice("새 상자·공·바닥에 %s 재질을 씁니다." % RigidWorld.MAT_NAMES[m])
+
+
+func _on_floor_material_pressed() -> void:
+	var n := rigid.set_floor_material(_rigid_material)
+	_show_notice("바닥 %d개를 %s 재질로 바꿨습니다. 위에 있던 물체는 그대로 놓여 있습니다." % [n, RigidWorld.MAT_NAMES[_rigid_material]])
+
+
+func _on_preset_selected(index: int) -> void:
+	_apply_preset(index)
+
+
 func _on_preset_pressed() -> void:
+	_apply_preset(_preset_option.selected)
+
+
+func _apply_preset(index: int) -> void:
 	_selected_body = null
 	_drag_body = null
 	if _canvas != null:
@@ -559,8 +750,72 @@ func _on_preset_pressed() -> void:
 	if _energy_panel != null:
 		_energy_panel.visible = false
 	_set_paused(false)
-	rigid.preset_feather_iron()
-	_show_notice("물체를 초기화하고 깃털과 쇠공을 같은 높이에 놓았습니다. 매질을 바꾼 뒤 다시 눌러 비교해 보세요.")
+	grid.clear()
+	rigid.clear_all()
+	rigid.set_floor_material(RigidWorld.STONE)
+	match index:
+		1:
+			_preset_copper_pot()
+		2:
+			_preset_buoyancy()
+		3:
+			_preset_vacuum_fire()
+		_:
+			rigid.preset_feather_iron()
+			_show_notice("깃털과 쇠공을 같은 높이에 놓았습니다. 매질을 바꾼 뒤 프리셋을 다시 골라 비교해 보세요.")
+			_tex_dirty = true
+			return
+	_tex_dirty = true
+
+
+## 구리 냄비 끓이기: 구리 냄비 + 물 + 아래 히터.
+func _preset_copper_pot() -> void:
+	_select_medium(Medium.Level.NORMAL, false)
+	for y in range(93, 95):
+		for x in range(63, 98):
+			grid.set_cell(x, y, Materials.COPPER)
+	for y in range(64, 93):
+		for x in range(63, 65):
+			grid.set_cell(x, y, Materials.COPPER)
+		for x in range(96, 98):
+			grid.set_cell(x, y, Materials.COPPER)
+	for y in range(79, 93):
+		for x in range(65, 96):
+			grid.set_cell(x, y, Materials.WATER)
+	for y in range(95, 97):
+		for x in range(66, 95):
+			grid.set_cell(x, y, Materials.HEATER)
+	_show_notice("구리 냄비에 물을 채우고 아래에 히터를 놓았습니다. 잠시 기다리면 물이 100°C에서 끓어 증기가 올라옵니다.")
+
+
+## 재질 부력 비교: 물을 채운 수조에 나무·철·얼음·고무 물체를 떨어뜨린다.
+func _preset_buoyancy() -> void:
+	_select_medium(Medium.Level.NORMAL, false)
+	for y in range(70, 115):
+		for x in range(26, 30):
+			grid.set_cell(x, y, Materials.STONE)
+		for x in range(130, 134):
+			grid.set_cell(x, y, Materials.STONE)
+	for y in range(98, 115):
+		for x in range(31, 130):
+			grid.set_cell(x, y, Materials.WATER)
+	rigid.spawn_box(Vector2(45.0, 74.0), Vector2(12.0, 8.0), RigidWorld.WOOD)
+	rigid.spawn_box(Vector2(75.0, 74.0), Vector2(12.0, 8.0), RigidWorld.IRON)
+	rigid.spawn_ball(Vector2(105.0, 74.0), "ball", RigidWorld.ICE)
+	rigid.spawn_ball(Vector2(120.0, 74.0), "ball", RigidWorld.RUBBER)
+	_show_notice("나무·얼음·고무는 물에 뜨고 철은 가라앉습니다. 집기로 물체를 골라 계기판과 재질을 확인해 보세요.")
+
+
+## 진공 실험: 진공으로 바꾸고 나무와 불을 놓는다.
+func _preset_vacuum_fire() -> void:
+	_select_medium(Medium.Level.VACUUM, false)
+	for y in range(100, 110):
+		for x in range(60, 76):
+			grid.set_cell(x, y, Materials.WOOD)
+	for y in range(92, 96):
+		for x in range(64, 72):
+			grid.set_cell(x, y, Materials.FIRE)
+	_show_notice("진공에서는 산소가 없어 불이 바로 꺼지고 나무로 옮겨붙지 않습니다. 매질을 '보통'으로 바꾸면 다시 타오릅니다.")
 
 
 func _on_fit_view_pressed() -> void:
@@ -643,12 +898,14 @@ func _on_pointer_dragged(w: Vector2, dw: Vector2) -> void:
 			var affected := grid.apply_wind_brush(pos, _current_brush_radius(), dw, strength)
 			if affected > 0:
 				_tex_dirty = true
+			elif grid.in_vacuum:
+				_show_notice("진공에는 공기가 없어 바람이 불지 않습니다.")
 	elif _current_tool == "floor":
 		_floor_end = pos
 		_canvas.floor_preview_from = _floor_start
 		_canvas.floor_preview_to = _floor_end
 	elif _current_tool == "pick":
-		if _drag_body != null and is_instance_valid(_drag_body):
+		if _drag_body != null and is_instance_valid(_drag_body) and not _drag_body.is_queued_for_deletion():
 			var target := w + _grab_offset
 			target.x = clampf(target.x, 4.0, 156.0)
 			target.y = clampf(target.y, 4.0, 112.0)
@@ -661,7 +918,7 @@ func _on_pointer_dragged(w: Vector2, dw: Vector2) -> void:
 
 func _on_pointer_released(w: Vector2) -> void:
 	if _current_tool == "floor":
-		rigid.spawn_floor(_floor_start, _floor_end)
+		rigid.spawn_floor(_floor_start, _floor_end, _rigid_material)
 		_canvas.floor_preview_active = false
 	elif _current_tool == "pick":
 		_release_drag_body()
@@ -706,7 +963,7 @@ func _place_box(pos: Vector2) -> void:
 	if not rigid.can_place(p, maxf(size.x, size.y) * 0.5):
 		_show_notice("다른 물체와 겹쳐서 상자를 놓을 수 없어요. 빈 곳을 눌러 주세요.")
 		return
-	rigid.spawn_box(p, size)
+	rigid.spawn_box(p, size, _rigid_material)
 
 
 func _place_ball(pos: Vector2) -> void:
@@ -717,7 +974,7 @@ func _place_ball(pos: Vector2) -> void:
 	if not rigid.can_place(p, BALL_RADIUS):
 		_show_notice("다른 물체와 겹쳐서 공을 놓을 수 없어요. 빈 곳을 눌러 주세요.")
 		return
-	rigid.spawn_ball(p, "ball")
+	rigid.spawn_ball(p, "ball", _rigid_material)
 
 
 func _pick_at(w: Vector2) -> void:
@@ -731,6 +988,10 @@ func _pick_at(w: Vector2) -> void:
 		b.angular_velocity = 0.0
 		_canvas.selected_body = b
 		_energy_panel.visible = true
+		var info: Dictionary = b.get_meta("info")
+		_rigid_material = int(info.material)
+		for i in range(_material_buttons.size()):
+			_material_buttons[i].button_pressed = (i == _rigid_material)
 	else:
 		_selected_body = null
 		_drag_body = null
@@ -739,7 +1000,7 @@ func _pick_at(w: Vector2) -> void:
 
 
 func _release_drag_body() -> void:
-	if _drag_body != null and is_instance_valid(_drag_body):
+	if _drag_body != null and is_instance_valid(_drag_body) and not _drag_body.is_queued_for_deletion():
 		_drag_body.linear_velocity = Vector2.ZERO
 		_drag_body.angular_velocity = 0.0
 		_drag_body.freeze = false
@@ -762,13 +1023,28 @@ func _process(delta: float) -> void:
 			_accum = 0.0
 	if _tex_dirty:
 		_refresh_ca_texture()
+	_guard_destroyed_grab()
 	_update_energy_panel()
 	_update_hud()
 
 
+## 집기 중이던 강체가 불타거나 녹아 사라지면 드래그 상태를 안전하게 푼다.
+func _guard_destroyed_grab() -> void:
+	if _drag_body != null and (not is_instance_valid(_drag_body) or _drag_body.is_queued_for_deletion()):
+		_drag_body = null
+		_selected_body = null
+		if _canvas != null:
+			_canvas.selected_body = null
+		if _energy_panel != null:
+			_energy_panel.visible = false
+		_show_notice("잡고 있던 물체가 사라져서 집기를 풀었습니다.")
+
+
 func _simulate_tick() -> void:
 	var t0 := Time.get_ticks_usec()
+	rigid.apply_to_grid(grid)
 	grid.tick()
+	rigid.interact_with_grid(grid)
 	var ms := float(Time.get_ticks_usec() - t0) / 1000.0
 	if _tick_ms_avg <= 0.0:
 		_tick_ms_avg = ms
@@ -804,6 +1080,11 @@ func _update_hud() -> void:
 	if _hud_label == null:
 		return
 	var fps := int(round(Engine.get_frames_per_second()))
-	_hud_label.text = "FPS %d  |  CA 틱 %.2f ms  |  입자 %d  |  매질 %s" % [
-		fps, _tick_ms_avg, grid.active_count, Medium.NAMES[_medium_level]
-	]
+	if _compact_hud:
+		_hud_label.text = "FPS %d | %.1fms | %d개 | %s | %.0f°C" % [
+			fps, _tick_ms_avg, grid.active_count, Medium.SHORT_NAMES[_medium_level], grid.max_temp
+		]
+	else:
+		_hud_label.text = "FPS %d  |  CA 틱 %.2f ms  |  입자 %d  |  매질 %s  |  최고 %.0f°C" % [
+			fps, _tick_ms_avg, grid.active_count, Medium.NAMES[_medium_level], grid.max_temp
+		]
