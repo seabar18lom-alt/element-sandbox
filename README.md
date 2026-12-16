@@ -49,7 +49,7 @@ tests/test_runner.gd      헤드리스 자동 검증 (102개 체크 + 벤치마�
 signing/                  공개 알파 테스트 키스토어 (비밀 아님 — docs/SIGNING.md)
 docs/SIGNING.md           서명 키 · 정식 키 전환 안내
 docs/STAGE1_REPORT.md     검증 프로토콜 보고서(흐름·가짜 처리·취약점·테스트 표)
-.github/workflows/build-android.yml   태그 푸시 시 APK 빌드 + Release 업로드
+docs/workflows/build-android.yml   Android APK 자동 빌드 워크플로 원본 (아래 "자동 빌드(CI) 붙이는 법" 참고)
 ```
 
 ### 2단계 확장을 위한 분리
@@ -78,22 +78,25 @@ godot --headless --path . --export-release "Android" build/SandboxLab.apk
 
 ## 릴리스 방법
 
-```bash
-git tag v0.1.0-alpha.2
-git push origin v0.1.0-alpha.2
-```
+> ℹ️ **이번 `v0.1.0-alpha.1`은 로컬에서 같은 명령으로 빌드·서명해 Release에 게시했습니다.** Pickle GitHub App에는 구조상 `workflows` 권한이 없어 `.github/workflows/` 파일을 대신 푸시할 수 없었기 때문입니다. 워크플로 파일 원본은 `docs/workflows/build-android.yml`에 있습니다.
+>
+> **자동 빌드(CI) 붙이는 법 (GitHub 웹에서 한 번):** GitHub에서 `Add file → Create new file` → 파일 이름에 `.github/workflows/build-android.yml`을 입력하고 [`docs/workflows/build-android.yml`](docs/workflows/build-android.yml) 내용 전체를 붙여넣어 Commit하면 끝입니다. 이후부터 아래가 자동으로 동작합니다.
 
-태그(`v*`)를 푸시하면 GitHub Actions가:
+워크플로가 저장소에 올라가 있으면, 태그(`v*`)를 푸시하거나 `Actions → Build Android APK → Run workflow`를 실행할 때 GitHub Actions가:
 1. Godot 4.7.2 + Android SDK 준비 → `--import`
 2. 헤드리스 테스트 실행 (실패 시 빌드 중단)
 3. 서명된 릴리스 APK 내보내기 (`versionName` = 태그에서 `v` 제외, `versionCode` = 1000 + 실행번호)
 4. APK 서명·패키지명·버전 검증 + SHA-256 생성
 5. **GitHub Release**에 APK·SHA-256 첨부 (`--latest`, prerelease 표시 없음 → Obtainium 기본 설정으로 추적 가능)
 
-`Actions → Build Android APK → Run workflow`로도 수동 실행할 수 있습니다(선택 입력: `tag`).
+```bash
+git tag v0.1.0-alpha.2
+git push origin v0.1.0-alpha.2
+```
 
 ## 알려진 1단계 한계 (2단계에서 이어짐)
 
+- **GitHub Actions 자동 빌드 워크플로**는 `docs/workflows/build-android.yml`에 준비되어 있으나 이번 빌드 시점에는 `.github/workflows/`에 올라가 있지 않습니다(위 "릴리스 방법"의 한 번 복사하면 활성화).
 - 입자 격자와 강체는 아직 서로 충돌하지 않습니다(서로 통과).
 - 공기 저항은 Godot `linear_damp`/`angular_damp`의 단순 감쇠식입니다(실제 유체 아님). 매질 토글은 강체에만 적용됩니다.
 - `배속`은 원소 CA 틱에만 적용되고 강체 물리는 실시간(60 Hz)입니다. `일시정지`는 둘 다 멈춥니다.

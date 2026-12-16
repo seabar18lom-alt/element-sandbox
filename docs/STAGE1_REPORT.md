@@ -4,7 +4,6 @@
 - 엔진: Godot 4.7.2 (2D, GDScript, GL Compatibility, arm64-v8a)
 - 패키지: `com.hayeon.sandboxlab` · 표시 이름 `Sandbox Lab` · versionCode 1000 (로컬 첫 빌드) · minSdk 24 · targetSdk 36
 - 작성: 2026-12-16
-
 ---
 
 ## ① 구현 5단계 요약 (앱이 실제로 동작하는 흐름)
@@ -84,8 +83,12 @@
 1. Godot 4.7.2 / GDScript / GL Compatibility 2D 프로젝트이며, 시뮬레이션(`scripts/sim/`)과 화면(`scripts/ui/`)·오케스트레이터(`scripts/main.gd`)를 분리했다.
 2. 원소 CA는 160×120 바이트 격자 + 청크 활성화 + RGB8 `ImageTexture` 갱신이며 물질 8종·바람·지우개·배속·일시정지를 구현했다.
 3. 강체는 `RigidBody2D` 상자/공(깃털·쇠공 속성), 정적 바닥·플랫폼·벽, 매질 4단계 감쇠, 에너지 계산(순수 함수 `energy_calc.gd`)과 계기판을 구현했다.
-4. GitHub Actions가 태그 푸시/수동 실행 시 Godot 4.7.2 + Android SDK로 APK를 내보내 서명·검증 후 GitHub Release에 올린다(서명 키: 우선 GitHub Secrets, 없으면 공개 알파 테스트 키).
-5. 헤드리스 자동 검증 102개 통과(0 실패), 로컬 APK 빌드 성공(28.8MB, 패키지 `com.hayeon.sandboxlab`, v2/v3 서명 검증).
+4. APK는 Godot 4.7.2 + Android SDK + JDK 17로 로컬에서 내보내·서명·검증(28,777,115 bytes, v2/v3 서명, `com.hayeon.sandboxlab`, versionName `0.1.0-alpha.1`)한 뒤 GitHub Release `v0.1.0-alpha.1`에 게시했다(다운로드·SHA-256 일치 확인). GitHub Actions 자동 빌드 워크플로는 `docs/workflows/build-android.yml`에 준비되어 있고, GitHub App `workflows` 권한 제약으로 아직 `.github/workflows/`에 올리지 못해 사용자가 GitHub 웹에서 한 번 복사해 넣으면 활성화된다.
+5. 헤드리스 자동 검증 102개 통과(0 실패), 합성 스트레스 벤치마크 CA 틱 평균 9.95ms·RGB 버퍼 2.54ms.
+
+**GitHub Actions 자동 빌드 상태 (정직하게)**
+- 이번 실행에서는 Pickle GitHub App에 `workflows` 권한이 없어 `.github/workflows/build-android.yml` 푸시가 403으로 거부되었습니다(API도 동일). 그래서 **워크플로 실행(CI 빌드)은 아직 미검증**이며, Release의 APK는 같은 설정(`export_presets.cfg`·같은 키스토어·같은 명령)으로 로컬에서 빌드한 것입니다.
+- 활성화 방법(한 줄): GitHub 웹에서 `Add file → Create new file` → 이름 `.github/workflows/build-android.yml` → `docs/workflows/build-android.yml` 내용 붙여넣기 → Commit. 이후 `Actions → Build Android APK → Run workflow`(또는 새 태그 푸시)로 CI 빌드가 돌며, 다음 빌드의 versionCode는 `1000 + 실행번호`(≥1001)라 현재 설치본(1000) 위로 업데이트됩니다.
 
 **환경 결함 체크포인트(로컬 빌드 환경)**
 - 로컬에 Godot 4.7.2 에디터와 Android export 템플릿(android_release.apk/android_debug.apk/version.txt)을 설치해 빌드 검증. export 템플릿 전체 `tpz`(1.28GB)는 로컬 파일 크기 제한(512MB) 때문에 HTTP Range로 안드로이드 템플릿 3개만 받아 사용 — CI 워크플로는 정식으로 `tpz`를 받아 해당 3개만 풀어 캐시한다.
