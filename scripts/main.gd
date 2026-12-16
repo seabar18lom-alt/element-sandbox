@@ -24,7 +24,7 @@ const ThemeBuilder = preload("res://scripts/ui/theme_builder.gd")
 const CA_W := 160
 const CA_H := 120
 const TICK_HZ := 30.0
-const VERSION_TEXT := "v0.1.0-alpha.6"
+const VERSION_TEXT := "v0.1.0-alpha.7"
 const BRUSH_SIZES := [3.0, 6.0, 11.0]
 const BRUSH_NAMES := ["작게", "보통", "크게"]
 const BOX_SIZE := Vector2(12.0, 8.0)
@@ -1092,8 +1092,7 @@ func _select_tool(id: String) -> void:
 	var def: Dictionary = _tool_defs[id]
 	_current_tool = id
 	_cancel_wire_pending()
-	_blob_stroke_active = false
-	_blob_stroke_cells.clear()
+	_abort_blob_stroke()
 	if def.kind == "material":
 		_current_material = int(def.material)
 	_sync_tool_buttons()
@@ -1210,13 +1209,12 @@ func _set_screen_mode(mode: int, announce: bool = true, keep_contents: bool = tr
 		return
 	var dims: Dictionary = SCREEN_MODES[mode]
 	var old_grid = grid
+	_abort_blob_stroke()
 	var new_grid = CAGrid.new(int(dims.w), int(dims.h))
 	new_grid.set_vacuum(_medium_level == Medium.Level.VACUUM)
 	if keep_contents and old_grid != null and old_grid.active_count > 0:
 		new_grid.resample_from(old_grid)
 	grid = new_grid
-	_blob_stroke_active = false
-	_blob_stroke_cells.clear()
 	if rigid != null:
 		rigid.set_grid(grid)
 	if machines != null:
@@ -1244,8 +1242,7 @@ func _on_preset_pressed() -> void:
 func _apply_preset(index: int) -> void:
 	_clear_selection()
 	_cancel_wire_pending()
-	_blob_stroke_active = false
-	_blob_stroke_cells.clear()
+	_abort_blob_stroke()
 	if _preset_option != null and index >= 0 and index < _preset_option.item_count:
 		_preset_option.selected = index
 	if _save_dialog != null:
@@ -1569,8 +1566,7 @@ func _on_clear_confirm() -> void:
 func _perform_clear_all() -> void:
 	_clear_selection()
 	_cancel_wire_pending()
-	_blob_stroke_active = false
-	_blob_stroke_cells.clear()
+	_abort_blob_stroke()
 	if grid != null:
 		grid.clear()
 	if rigid != null:
@@ -1723,8 +1719,7 @@ func _load_slot(slot: int) -> Dictionary:
 func _apply_save_data(data: Dictionary) -> void:
 	_clear_selection()
 	_cancel_wire_pending()
-	_blob_stroke_active = false
-	_blob_stroke_cells.clear()
+	_abort_blob_stroke()
 	# 저장된 격자 크기가 현재 화면 크기와 다르면 모드를 먼저 맞춘다.
 	var gd = data.get("grid", {})
 	if typeof(gd) == TYPE_DICTIONARY and gd.has("grid_w") and gd.has("grid_h"):
@@ -1814,8 +1809,8 @@ func _on_pointer_pressed(w: Vector2) -> void:
 	if _is_paint_tool():
 		_canvas.brush_visible = true
 		if _use_blob_draw():
+			_abort_blob_stroke()
 			_blob_stroke_active = true
-			_blob_stroke_cells.clear()
 			_paint_blob_stamp(pos)
 		else:
 			_paint_stamp(pos)
@@ -1889,8 +1884,7 @@ func _on_pointer_released(w: Vector2) -> void:
 func _on_pointer_cancelled() -> void:
 	_canvas.brush_visible = false
 	_canvas.floor_preview_active = false
-	_blob_stroke_active = false
-	_blob_stroke_cells.clear()
+	_abort_blob_stroke()
 	_release_drag_body()
 	_canvas.queue_redraw()
 
@@ -1923,24 +1917,12 @@ func _paint_blob_stamp(pos: Vector2) -> void:
 	var mat := _current_material
 	var center := pos / float(grid.cell_size)
 	var radius := _current_brush_radius() / float(grid.cell_size)
-	var changed := grid.paint_circle(center, mat, radius)
+	# paint_circle 이 실제로 칠한 칸을 그대로 받아 기록한다(alpha.7).
+	# 예전에는 반올림 중심(paint_circle)과 소수점 중심(기록 루프)이 달라 원 가장자리 칸이 기록에서 빠지고,
+	# 그 칸들이 격자에 고정 구리 픽셀(공중 잔해)로 남았다.
+	var changed := grid.paint_circle(center, mat, radius, _blob_stroke_cells)
 	if changed > 0:
 		_tex_dirty = true
-	var cx := int(round(center.x))
-	var cy := int(round(center.y))
-	var r := int(ceil(radius))
-	var r2 := radius * radius
-	var gw: int = grid.w
-	var gh: int = grid.h
-	for yy in range(maxi(0, cy - r), mini(gh - 1, cy + r) + 1):
-		var dy := float(yy) - center.y
-		for xx in range(maxi(0, cx - r), mini(gw - 1, cx + r) + 1):
-			var dx := float(xx) - center.x
-			if dx * dx + dy * dy > r2:
-				continue
-			var i := yy * gw + xx
-			if grid.solid[i] == 0 and int(grid.cells[i]) == mat:
-				_blob_stroke_cells[i] = mat
 
 
 func _paint_blob_stroke_to(pos: Vector2) -> void:
@@ -1950,11 +1932,26 @@ func _paint_blob_stroke_to(pos: Vector2) -> void:
 	var dist := from.distance_to(pos)
 	if dist < 0.001:
 		return
-	var steps := clampi(int(ceil(dist / spacing)), 1, 48)
+	# 빠른 스윴에도 보간 간격을 spacing 이하로 유지한다(상한 256 — 화면보다 먼 점프도 256단계로 충분).
+	var steps := clampi(int(ceil(dist / spacing)), 1, 256)
 	for s in range(1, steps + 1):
 		var p := from.lerp(pos, float(s) / float(steps))
 		_paint_blob_stamp(p)
 	_last_stroke_world = pos
+
+
+## 진행 중인 중력 물체 획을 버린다(도구·화면 전환, 터치 취소로 끊길 때).
+## 미리보기로 격자에 칠해 둔 픽셀을 모두 지워 공중에 고정 잔해가 남지 않게 한다(alpha.7).
+func _abort_blob_stroke() -> void:
+	_blob_stroke_active = false
+	if _blob_stroke_cells.is_empty():
+		return
+	if grid != null:
+		var gw: int = grid.w
+		for i in _blob_stroke_cells.keys():
+			grid.set_cell(int(i) % gw, int(i) / gw, Materials.EMPTY)
+		_tex_dirty = true
+	_blob_stroke_cells.clear()
 
 
 func _finish_blob_stroke() -> void:

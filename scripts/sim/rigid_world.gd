@@ -40,6 +40,10 @@ const FLOOD_DELAY := 0.5
 const FLOOD_RISE_SPEED := 25.0
 ## 공기실이 완전히 차는 데 걸리는 시간(초). 한 번에 차지 않고 서서히 찬다.
 const FLOOD_FILL_SECONDS := 1.2
+## 실제 격자에서 공기실 안쪽 칸이 이 비율 이상 액체로 차면 '가득 참'으로 보고 쓸어 담은 물까지 침수로 센다(alpha.7).
+const FLOOD_ALL_RATIO := 0.65
+## '가득 참'으로 보려면 위에서 들어온 물(쓸어 담은 물이 아닌 것)이 공기실 안쪽의 이 비율 이상이어야 한다.
+const FLOOD_ALL_MIN_RATIO := 0.20
 
 ## 그리기 방식으로 만든 구조물(blob)에 쓸 수 있는 재질 → 강체 재질(대표) 대응.
 const BLOB_RIGID_MAP := {
@@ -348,6 +352,22 @@ func spawn_blob_cells(cell_pixels: Array, cell_size_override: float = -1.0, rot:
 			cavity_set[key] = true
 		else:
 			rim_top_ky = mini(rim_top_ky, key.y)
+	# 실제 격자 침수 스캔에 쓸 공기실 '안쪽' 칸(alpha.7): 선체 픽셀과 8방향으로 맞닿은 경계 한 겹을 뺀다.
+	# 얇은 선체가 기울었을 때 계단 모양 solid 가장자리의 물이 공기실 칸으로 오탐되는 것을 막는다.
+	var inner_cavity := {}
+	for key in cavity_set.keys():
+		var on_edge := false
+		for dy in range(-1, 2):
+			for dx in range(-1, 2):
+				if dx == 0 and dy == 0:
+					continue
+				if pixel_set.has(Vector2i(key.x + dx, key.y + dy)):
+					on_edge = true
+					break
+			if on_edge:
+				break
+		if not on_edge:
+			inner_cavity[key] = true
 	var inertia := 0.0
 	for p in pixels:
 		var lx2 := (float(p[0]) + 0.5) * cs
@@ -418,7 +438,8 @@ func spawn_blob_cells(cell_pixels: Array, cell_size_override: float = -1.0, rot:
 		"cell_size": cs, "com_local": com, "pixels": pixels, "hull": hull,
 		"pixel_set": pixel_set, "runs": runs, "dom_material": dom_mat, "origin_cell": origin_cell,
 		"cavity_set": cavity_set, "flood_set": {}, "rim_top_ky": rim_top_ky,
-		"flood_timer": 0.0,
+		"flood_timer": 0.0, "wet_map": {}, "actual_wet_count": 0, "cavity_grid_prev": {}, "scoop_cells": {}, "flood_all": false,
+		"inner_cavity": inner_cavity, "inner_cavity_count": inner_cavity.size(),
 		"rim_cells": _rim_cells_of(hull, rim_top_ky),
 		"bounds_local": Rect2(float(min_cx - origin_cell.x) * cs, float(min_cy - origin_cell.y) * cs, bw, bh),
 	})
@@ -502,15 +523,126 @@ func _blob_greedy_runs(pixel_set: Dictionary, cs: float) -> Array:
 ## 아래에서부터 서서히(틱당 몇 칸씩) 차고, 찬 칸은 부력을 잃고 물 무게만큼 가라앉는다.
 ## 잠깐 출렁이며 뱃전이 물을 스치는 정도로는 침수되지 않는다.
 ## 칸마다 힘을 COM(무게중심) 기준 토크와 함께 더해 기울기·전복이 자연스럽게 나온다.
+## 실제 격자(ca_grid)에서 공기실 칸에 액체가 들어차 있는지 훑어 wet_map을 갱신한다(alpha.7).
+## apply_to_grid 와 같은 자세에서 3틱마다 한 번(캐시 wet_map) 스캔하고, _apply_blob_buoyancy 는 그 캐시를 쓴다.
+## - blob 공기실 '안쪽' 칸의 현재 회전·위치 기준 월드 좌표 → ca_grid 셀을 조회해 액체(물·기름·용암·산성액)가 있으면 wet_map에 담는다.
+## - 회전하거나 반 칸 어긋난 구조물은 바로 인접한 1칸까지 본다. 단, 그 인접 칸의 중심을 구조물 로컬 좌표로
+##   되돌렸을 때 '이 공기실 칸'이 될 때만 센다 — 배 바깥 물이 얇은 선체 너머로 오탐되지 않게.
+## - 배가 물에 잠기며 쓸어 담은 바깥 물(scoop_cells)은 배수 공기 자리로 보고 세지 않는다.
+## - 다만 공기실 안쪽 액체가 들어차면(FLOOD_ALL_RATIO 이상) 공기실이 이미 물로 가득 찬 것으로 보고
+##   쓸어 담은 물까지 전부 침수로 센다 — 가득 차면 부력을 잃고 가라앉는다.
+## - 결과는 info.wet_map / info.actual_wet_count 에 캐시하고, 물이 빠지거나 증발하면 다음 스캔에서 빠진다.
+func _scan_blob_wet(b: RigidBody2D, info: Dictionary) -> void:
+	var wet_map: Dictionary = info.wet_map
+	wet_map.clear()
+	var cavity: Dictionary = info.get("inner_cavity", {})
+	if cavity.is_empty():
+		cavity = info.cavity_set
+	if cavity.is_empty() or grid == null:
+		info.actual_wet_count = 0
+		return
+	var scoop: Dictionary = info.get("scoop_cells", {})
+	var gw: int = int(grid.w)
+	var gh: int = int(grid.h)
+	var gcs: float = float(grid.cell_size)
+	var cells: PackedByteArray = grid.cells
+	var cs: float = float(info.get("cell_size", 1.0))
+	var rot: float = b.rotation
+	var cr := cos(rot)
+	var sr := sin(rot)
+	var bx: float = b.position.x
+	var by: float = b.position.y
+	var rotated: bool = absf(rot) > 0.015
+	var n_cav: int = cavity.size()
+	var liquid_any: int = 0
+	# 1) 공기실 안쪽 칸을 훑는다: 액체가 있는 칸 수(쓸어 담은 물 포함)와 '진짜 들어온 물' 칸을 따로 센다.
+	for key in cavity.keys():
+		var kx: int = key.x
+		var ky: int = key.y
+		var lx: float = (float(kx) + 0.5) * cs
+		var ly: float = (float(ky) + 0.5) * cs
+		var wx: float = bx + lx * cr - ly * sr
+		var wy: float = by + lx * sr + ly * cr
+		var gx := int(floor(wx / gcs))
+		var gy := int(floor(wy / gcs))
+		var m := _liquid_cell_at(cells, gw, gh, gx, gy)
+		if m >= 0:
+			liquid_any += 1
+			if not scoop.has(gy * gw + gx):
+				wet_map[key] = m
+			continue
+		if not rotated:
+			continue
+		# 인접 1칸 보정(회전 구조물): 그 칸 중심을 구조물 로컬로 되돌렸을 때 '이 공기실 칸'이 되는 액체만 이 칸의 물로 본다.
+		for d in [[1, 0], [-1, 0], [0, 1], [0, -1]]:
+			var nx: int = gx + int(d[0])
+			var ny: int = gy + int(d[1])
+			var nm := _liquid_cell_at(cells, gw, gh, nx, ny)
+			if nm < 0 or scoop.has(ny * gw + nx):
+				continue
+			var nwx: float = (float(nx) + 0.5) * gcs - bx
+			var nwy: float = (float(ny) + 0.5) * gcs - by
+			var nlx: float = nwx * cr + nwy * sr
+			var nly: float = -nwx * sr + nwy * cr
+			if Vector2i(int(floor(nlx / cs)), int(floor(nly / cs))) == key:
+				wet_map[key] = nm
+				liquid_any += 1
+				break
+	# 2) 공기실 안쪽이 액체로 거의 가득 차고, 위에서 들어온 물(쓸어 담은 물이 아닌 것)도 꽤 차 있으면
+	#    공기실이 물로 가득 찬 것으로 보고 쓸어 담은 물까지 전부 침수로 센다.
+	#    (경계의 작은 누수 몇 칸만으로는 발동하지 않게 '들어온 물'도 일정 비율 이상일 때만.)
+	var wet_n: int = wet_map.size()
+	var was_flood_all: bool = bool(info.get("flood_all", false))
+	var flood_all: bool = false
+	if wet_n > 0 and wet_n < n_cav \
+			and float(wet_n) >= FLOOD_ALL_MIN_RATIO * float(n_cav) \
+			and float(liquid_any) >= FLOOD_ALL_RATIO * float(n_cav):
+		flood_all = true
+	elif was_flood_all and wet_n > 0:
+		# 히스테리시스: 한 번 물이 가득 들어찬(침수 중인) 배는 물이 남아 있는 한 계속 침수로 센다.
+		flood_all = true
+	if flood_all:
+		for key in cavity.keys():
+			if wet_map.has(key):
+				continue
+			var kx2: int = key.x
+			var ky2: int = key.y
+			var lx2: float = (float(kx2) + 0.5) * cs
+			var ly2: float = (float(ky2) + 0.5) * cs
+			var gx2 := int(floor((bx + lx2 * cr - ly2 * sr) / gcs))
+			var gy2 := int(floor((by + lx2 * sr + ly2 * cr) / gcs))
+			var m2 := _liquid_cell_at(cells, gw, gh, gx2, gy2)
+			if m2 >= 0:
+				wet_map[key] = m2
+	info["flood_all"] = flood_all
+	info.actual_wet_count = wet_map.size()
+
+
+## 격자 칸 (gx, gy)가 액체면 그 물질 번호, 아니면 -1.
+func _liquid_cell_at(cells: PackedByteArray, gw: int, gh: int, gx: int, gy: int) -> int:
+	if gx < 0 or gx >= gw or gy < 0 or gy >= gh:
+		return -1
+	var m: int = int(cells[gy * gw + gx])
+	if m > 0 and m < Materials.COUNT and int(Materials.KIND[m]) == Materials.KIND_LIQUID:
+		return m
+	return -1
+
+
 func _apply_blob_buoyancy(b: RigidBody2D, info: Dictionary, resample: bool, water_y: float, delta: float) -> void:
 	if water_y > 9000.0:
 		if resample:
 			info.submerged = 0.0
+			if not (info.wet_map as Dictionary).is_empty():
+				(info.wet_map as Dictionary).clear()
+				info.actual_wet_count = 0
 			_apply_damp(b, 0.0)
 		return
 	if b.position.y + float(info.radius) < water_y - 0.5:
 		if resample:
 			info.submerged = 0.0
+			if not (info.wet_map as Dictionary).is_empty():
+				(info.wet_map as Dictionary).clear()
+				info.actual_wet_count = 0
 			_apply_damp(b, 0.0)
 		return
 	var cs: float = float(info.get("cell_size", 1.0))
@@ -571,22 +703,37 @@ func _apply_blob_buoyancy(b: RigidBody2D, info: Dictionary, resample: bool, wate
 					k += 1
 					quota -= 1
 	info.flooded = flood_set.size()
+	# wet_map 은 apply_to_grid 에서 3틱마다 갱신된 캐시를 그대로 쓴다(alpha.7).
+	var wet_map: Dictionary = info.wet_map
 	var buoy_f_cell: float = WATER_DENSITY * 0.001 * GRAVITY * area
 	var flood_f_cell: float = WATER_DENSITY * 0.001 * GRAVITY * area
 	var fy := 0.0
 	var torque := 0.0
 	var sub_count := 0
 	for h in hull:
-		var lx: float = (float(h[0]) + 0.5) * cs
-		var ly: float = (float(h[1]) + 0.5) * cs
+		var hx: int = int(h[0])
+		var hy: int = int(h[1])
+		var lx: float = (float(hx) + 0.5) * cs
+		var ly: float = (float(hy) + 0.5) * cs
 		var wy: float = by + lx * sr + ly * cr
-		if wy <= water_y:
-			continue
-		sub_count += 1
 		var rx: float = lx - com_local.x
 		var ry: float = ly - com_local.y
 		var rwx: float = rx * cr - ry * sr
-		if int(h[2]) < 0 and flood_set.has(Vector2i(int(h[0]), int(h[1]))):
+		if int(h[2]) < 0:
+			var key := Vector2i(hx, hy)
+			# 실제 격자에 액체가 들어찬 공기실 칸: 마른 부력 제외 + 액체 무게만큼 아래로.
+			if wet_map.has(key):
+				var wm: int = int(wet_map[key])
+				var wf: float = flood_f_cell * float(Materials.DENSITY[wm])
+				fy += wf
+				torque += rwx * wf
+				if wy > water_y:
+					sub_count += 1
+				continue
+		if wy <= water_y:
+			continue
+		sub_count += 1
+		if int(h[2]) < 0 and flood_set.has(Vector2i(hx, hy)):
 			fy += flood_f_cell
 			torque += rwx * flood_f_cell
 			continue
@@ -790,6 +937,44 @@ func apply_to_grid(g: RefCounted) -> void:
 			var bx: float = b.position.x
 			var by: float = b.position.y
 			var tilted: bool = absf(rot) > 0.004
+			var cavity: Dictionary = info.get("cavity_set", {})
+			var push_block = null
+			var scoop: Dictionary = info.get("scoop_cells", {})
+			if not cavity.is_empty():
+				# 공기실 칸 매핑·배수(scoop) 표시는 구조물이 반 칸 이상 움직였거나 기울기가 바뀔 때만 다시 한다(alpha.7 성능).
+				var pose: Array = info.get("cav_book_pose", [])
+				var moved: bool = pose.is_empty() \
+						or absf(bx - float(pose[0])) > cs * 0.5 \
+						or absf(by - float(pose[1])) > cs * 0.5 \
+						or absf(rot - float(pose[2])) > 0.01
+				if moved:
+					var cav_prev: Dictionary = info.get("cavity_grid_prev", {})
+					# 두 딕셔너리를 번갈아 재사용(이전 칸 집합과 비교하기 위해) — 깊은 복사 없이 스왑.
+					push_block = info.get("cavity_grid_spare", {})
+					push_block.clear()
+					for ckey in cavity.keys():
+						var clx: float = (float(ckey.x) + 0.5) * bcs
+						var cly: float = (float(ckey.y) + 0.5) * bcs
+						var cgx := int(floor((bx + clx * cr - cly * sr) / cs))
+						var cgy := int(floor((by + clx * sr + cly * cr) / cs))
+						if cgx >= 0 and cgx < gw and cgy >= 0 and cgy < gh:
+							push_block[cgy * gw + cgx] = true
+					# 배가 새로 차지한 공기실 칸에 원래 있던 바깥 물(배가 물에 잠기며 쓸어 담은 물)은
+					# '배 바깥 물'로 표시해 둔다(alpha.7). 격자에는 그대로 남지만 부은 물·넘친 물이 아니라
+					# 배가 밀어낸 공기 자리(배수)이므로 침수로 세지 않는다.
+					# 이미 물이 들어찬(침수 중인) 배는 새로 차지한 칸의 물도 배 안의 물로 센다.
+					var is_dry: bool = not bool(info.get("flood_all", false))
+					for cidx in push_block.keys():
+						if cav_prev.has(cidx):
+							continue
+						var ci: int = int(cidx)
+						if is_dry and _is_liquid_material(int(g.cells[ci])):
+							scoop[ci] = true
+					info["cavity_grid_prev"] = push_block
+					info["cavity_grid_spare"] = cav_prev
+					info["cav_book_pose"] = [bx, by, rot]
+				else:
+					push_block = info.get("cavity_grid_prev", {})
 			for px in info.pixels:
 				var lx: float = (float(px[0]) + 0.5) * bcs
 				var ly: float = (float(px[1]) + 0.5) * bcs
@@ -798,13 +983,42 @@ func apply_to_grid(g: RefCounted) -> void:
 				var gx := int(floor(wx / cs))
 				var gy := int(floor(wy / cs))
 				if gx >= 0 and gx < gw and gy >= 0 and gy < gh:
-					g.mark_solid(gy * gw + gx)
+					var pi := gy * gw + gx
+					var st: int = g.mark_solid(pi, push_block)
+					if st == 1 and push_block != null:
+						scoop[pi] = true
 				if tilted:
 					# 회전한 얇은 벽의 대각선 틈으로 물이 새지 않게 오른쪽·아래 칸도 막는다.
 					if gx + 1 >= 0 and gx + 1 < gw and gy >= 0 and gy < gh:
-						g.mark_solid(gy * gw + gx + 1)
+						var pj := gy * gw + gx + 1
+						var stj: int = g.mark_solid(pj, push_block)
+						if stj == 1 and push_block != null:
+							scoop[pj] = true
 					if gx >= 0 and gx < gw and gy + 1 >= 0 and gy + 1 < gh:
-						g.mark_solid((gy + 1) * gw + gx)
+						var pk := (gy + 1) * gw + gx
+						var stk: int = g.mark_solid(pk, push_block)
+						if stk == 1 and push_block != null:
+							scoop[pk] = true
+			# 실제 격자 액체 침수 스캔(alpha.7): apply_to_grid 와 같은 자세로 동기화해 두고
+			# 성능을 위해 3틱마다 한 번만 훑는다(캐시 wet_map).
+			# 배수 표시 정리: 물이 빠진 칸, 또는 공기실도 선체 칸도 아닌 곳(지나갔던 바깥 물)의 표시는 지운다.
+			# 선체 칸에 잠깐 갇힌 바깥 물(mark_solid 결과 1)은 물이 남아 있는 동안 표시를 유지해
+			# 나중에 공기실로 나와도 침수로 세지 않는다. (물이 빠진 칸은 매 틱 정리해야 그 칸에 나중에
+			# 부은 물을 배수로 오인하지 않는다.)
+			if not scoop.is_empty():
+				for skey in scoop.keys():
+					var si: int = int(skey)
+					if not _is_liquid_material(int(g.cells[si])):
+						scoop.erase(skey)
+					elif push_block != null and not push_block.has(si) and int(g.solid[si]) == 0:
+						scoop.erase(skey)
+			info["scoop_cells"] = scoop
+			var scan_i: int = int(info.get("wet_scan_i", 0)) + 1
+			if scan_i >= 3:
+				info["wet_scan_i"] = 0
+				_scan_blob_wet(b, info)
+			else:
+				info["wet_scan_i"] = scan_i
 			continue
 		if shape == "circle":
 			var r2: float = float(info.radius) / cs
@@ -840,6 +1054,11 @@ func apply_to_grid(g: RefCounted) -> void:
 					var ly2 := dx2 * sa + dy2 * ca
 					if absf(lx2) <= half.x and absf(ly2) <= half.y:
 						g.mark_solid(row3 + xx)
+
+
+## 액체 물질 번호인가.
+func _is_liquid_material(m: int) -> bool:
+	return m > 0 and m < Materials.COUNT and int(Materials.KIND[m]) == Materials.KIND_LIQUID
 
 
 ## 강체와 입자의 상호작용(연소·용해·부식). 격자 틱마다 호출.

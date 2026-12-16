@@ -1,6 +1,6 @@
 # 🧪 Sandbox Lab (`element-sandbox`)
 
-2D 물리 샌드박스 안드로이드 앱 — **alpha.6: 손그리기 금속 배 부력·서서히 차는 침수·파도 모래 침식·320×240 성능** (`v0.1.0-alpha.6`)
+2D 물리 샌드박스 안드로이드 앱 — **alpha.7: 실제 격자 물 기반 배 내부 침수 · 중력 물체 그리기 잔해 제거** (`v0.1.0-alpha.7`)
 
 - Godot **4.7.2** (2D, GDScript, GL Compatibility)
 - 패키지 ID `com.hayeon.sandboxlab` · 표시 이름 **Sandbox Lab**
@@ -8,10 +8,13 @@
   - 저장소 주소: <https://github.com/seabar18lom-alt/element-sandbox>
   - Obtainium에서 위 주소를 추가하면 새 릴리스를 자동으로 받습니다.
 
-## 이 버전(alpha.6)에 들어간 것
+## 이 버전(alpha.7)에 들어간 것
 
 | 영역 | 내용 |
 |---|---|
+| 실제 격자 물 기반 배 내부 침수 (alpha.7) | 배의 공기실 칸을 실제 `ca_grid`와 대조해(3틱마다 스캔·캐시) **물·기름·용암·산성액이 들어차 있으면 그 칸은 부력을 잃고 액체 무게만큼 가라앉습니다**. 위에서 물을 붓거나 파도가 넘치면 실제로 흘러든 물이 침수로 잡혀 흘수가 깊어지고 가득 차면 가라앉습니다. 지우개로 물을 빼면 침수 0으로 돌아와 부력을 회복합니다. 배가 물에 잠기며 쓸어 담은 바깥 물(배수)은 침수로 세지 않아 **마른 배는 그대로 뜹니다** |
+| 중력 물체 그리기 잔해 제거 (alpha.7) | `중력 물체`로 그린 획의 **모든 픽셀이 빠짐없이 blob으로 변환**됩니다(예전에는 스탬프 가장자리 칸이 기록에서 빠져 공중에 구리 점·선 잔해가 남았습니다). 빠른 스윕 보간 상한 48→256, 터치 취소·도중 도구 전환·화면 전환 때 미리보기 픽셀까지 정리해 잔상 0칸 |
+| 손그리기 금속 배 부력 (alpha.6) | `보통` 붓(5칸 두께)으로 대충 그린 **구리·철·알루미늄·유리 U자 배도 물에 뜹**니다. 속이 빈 배(공기실 보유)는 껍데기 유효 질량 상한(흘수 55~86%)을 적용하고, **꽉 찬 구리·철 덩어리·구멍 하나 뚫린 덩어리는 그대로 가라앉습니다**. 물속·수면에 겹쳐 그려도 공기실의 물을 비우고 첫 프레임부터 뜹니다 |
 | 손그리기 금속 배 부력 (alpha.6) | `보통` 붓(5칸 두께)으로 대충 그린 **구리·철·알루미늄·유리 U자 배도 물에 뜹**니다. 속이 빈 배(공기실 보유)는 껍데기 유효 질량 상한(흘수 55~86%)을 적용하고, **꽉 찬 구리·철 덩어리·구멍 하나 뚫린 덩어리는 그대로 가라앉습니다**. 물속·수면에 겹쳐 그려도 공기실의 물을 비우고 첫 프레임부터 뜹니다 |
 | 서서히 차는 침수 (alpha.6) | 뱃전이 수면보다 1칸 더 깊게 **0.5초 이상** 잠겨야 물이 넘칩니다(출렁임·튀어오름 방어). 침수되면 공기실이 **1.2초에 걸쳐 아래에서부터 서서히 차오르고**, 다 차면 부력을 잃고 가라앉습니다 |
 | 파도·물 흐름 모래 침식 (alpha.6) | 물이 옆으로 흐르거나 위에서 쏟아져 **노출된 모래**에 닿으면 모래가 흐름 방향으로 씻겨 나갑니다(파도·물보라·바람). 바람 도구가 물도 밀어 파도를 일으키고, 떨어지는 상자·기어가 만든 파도도 모래언덕을 깎습니다. 잔잔한 물에서는 모래가 그대로 남습니다. 신규 프리셋 **`파도로 모래언덕 깎기`** |
@@ -69,10 +72,10 @@ scripts/
     machine_panel.gd      기계 계기판 패널 (RPM·기어비·토크·코일 턴수·통전·스위치 조절 버튼)
     theme_builder.gd      어두운 테마(큰 터치 버튼)
 assets/                   폰트(NanumGothic, OFL) · 런처 아이콘
-tests/test_runner.gd      헤드리스 자동 검증 (392개 체크 + 벤치마크)
+tests/test_runner.gd      헤드리스 자동 검증 (478개 체크 + 벤치마크)
 tools/capture.gd          실제 화면 캡처 스크립트 (Xvfb+OpenGL)
 tools/bench_alpha5.gd     160×120 / 320×240 틱 성능 실측 스크립트
-screenshots/              릴리스용 실제 화면 캡처 PNG (alpha.6: 01~08, 04b)
+screenshots/              릴리스용 실제 화면 캡처 PNG (alpha.7: 09~11 추가, 01~08, 04b)
 signing/                  공개 알파 테스트 키스토어 (비밀 아님 — docs/SIGNING.md)
 docs/SIGNING.md           서명 키 · 정식 키 전환 안내
 docs/STAGE1_REPORT.md     alpha.1 검증 보고서
@@ -81,6 +84,7 @@ docs/STAGE3_REPORT.md     alpha.3 검증 보고서(증기 흐름·온도 응결�
 docs/STAGE4_REPORT.md     alpha.4 검증 보고서(모터·기어·전자석·저장 3슬롯)
 docs/STAGE5_REPORT.md     alpha.5 검증 보고서(접이식 UI·320×240·모양 기반 배 부력)
 docs/STAGE6_REPORT.md     alpha.6 검증 보고서(손그리기 배 부력·점진 침수·모래 침식·320×240 성능)
+docs/STAGE7_REPORT.md     alpha.7 검증 보고서(실제 격자 배 내부 침수·중력 물체 그리기 잔해 제거)
 docs/workflows/build-android.yml   Android APK 자동 빌드 워크플로 원본 (아래 "자동 빌드(CI) 붙이는 법" 참고)
 ```
 
@@ -104,7 +108,7 @@ godot --headless --path . -s res://tests/test_runner.gd
 GODOT_ANDROID_KEYSTORE_RELEASE_PATH=signing/sandboxlab-alpha.keystore \
 GODOT_ANDROID_KEYSTORE_RELEASE_USER=sandboxlab-alpha \
 GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=sandboxlab-alpha \
-godot --headless --path . --export-release "Android" build/SandboxLab-v0.1.0-alpha.6.apk
+godot --headless --path . --export-release "Android" build/SandboxLab-v0.1.0-alpha.7.apk
 ```
 
 ## 릴리스 방법
@@ -121,9 +125,16 @@ godot --headless --path . --export-release "Android" build/SandboxLab-v0.1.0-alp
 5. **GitHub Release**에 APK·SHA-256 첨부 (`--latest`, prerelease 표시 없음 → Obtainium 기본 설정으로 추적 가능)
 
 ```bash
-git tag v0.1.0-alpha.6
-git push origin v0.1.0-alpha.6
+git tag v0.1.0-alpha.7
+git push origin v0.1.0-alpha.7
 ```
+
+## 알려진 alpha.7 한계
+
+- **배 내부 침수는 '배가 쓸어 담은 바깥 물(배수)'을 침수로 세지 않는 근사**입니다. 실제 격자에는 부력 공기 자리에 해당하는 물이 남아 있지만 `scoop_cells`로 표시해 제외하고, 공기실 안쪽에 액체가 거의 가득 차면(65% 이상 + 부은 물 20% 이상) 그때부터 전부 침수로 셉니다. 물을 한 모금 붓는 정도는 흘수만 깊어지고, 계속 부어 가득 차면 가라앉습니다.
+- **물은 배를 따라 움직이지 않습니다**(격자 물은 월드 고정). 아주 깊이 가라앉는 중에는 배 안의 물이 뒤로 처지듯 빠져나가 침수 수치가 잠시 흔들릴 수 있으나, 오버플로 타이머(뱃전 0.5초 잠김)와 `flood_all` 히스테리시스가 붙어 결국 가라앉습니다.
+- 공기실 안쪽 스캔은 가장자리 한 겹(선체와 8방향으로 맞닿은 칸)을 뺀 칸만 봅니다(얇은 회전 선체의 격자 계단 오탐 방지). 아주 좁은 공기실은 침수 감지가 늦을 수 있습니다.
+- 320×240 프리셋 6에서 침수 스캔 비용이 더해져 `apply_to_grid`가 1.55→2.5 ms로 늘었습니다(틱 예산 14 ms 안). 합성 스트레스 틱(20.9 ms)은 alpha.6과 같습니다.
 
 ## 알려진 alpha.6 한계
 

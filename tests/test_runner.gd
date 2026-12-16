@@ -74,6 +74,8 @@ func _run() -> void:
 	await _test_hand_drawn_boats()
 	await _test_sand_erosion()
 	await _test_perf_guards()
+	await _test_real_grid_flooding()
+	await _test_gravity_draw_residue()
 	print("=== RESULT: %d passed, %d failed ===" % [passed, failed])
 	if failed > 0:
 		for l in _fail_lines:
@@ -2723,6 +2725,294 @@ func _test_perf_guards() -> void:
 	var ms := float(Time.get_ticks_usec() - t0) / 1000.0 / 10.0
 	print("  BENCH 320 stress tick=%.2f ms (active=%d, chunks %d/%d)" % [ms, gs.active_count, gs.chunk_count, gs.chunk_count])
 	check(ms > 0.0, "320×240 합성 스트레스 측정", "%.2f ms" % ms)
+	main.queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 38 실제 격자 기반 배 내부 침수 (alpha.7)
+
+func _cavity_fill_cells(g, body, water: int, min_ky: int = -999, max_ky: int = 999) -> int:
+	var info: Dictionary = body.get_meta("info")
+	var cs: float = float(info.cell_size)
+	var cr := cos(body.rotation)
+	var sr := sin(body.rotation)
+	var n := 0
+	for key in info.cavity_set.keys():
+		if int(key.y) < min_ky or int(key.y) > max_ky:
+			continue
+		var lx: float = (float(key.x) + 0.5) * cs
+		var ly: float = (float(key.y) + 0.5) * cs
+		var gx := int(floor((body.position.x + lx * cr - ly * sr) / g.cell_size))
+		var gy := int(floor((body.position.y + lx * sr + ly * cr) / g.cell_size))
+		if gx >= 0 and gx < g.w and gy >= 0 and gy < g.h and g.solid[gy * g.w + gx] == 0:
+			g.set_cell(gx, gy, water)
+			n += 1
+	return n
+
+
+func _cavity_erase_cells(g, body) -> int:
+	# 사용자가 배 위를 지우개로 쓸듯이 선체+공기실 영역(바운딩 박스) 안의 액체를 모두 지운다.
+	var info: Dictionary = body.get_meta("info")
+	var cs: float = float(info.cell_size)
+	var cr := cos(body.rotation)
+	var sr := sin(body.rotation)
+	var bl: Rect2 = info.bounds_local
+	var n := 0
+	for ky in range(int(floor(bl.position.y / cs)) - 1, int(ceil(bl.end.y / cs)) + 2):
+		for kx in range(int(floor(bl.position.x / cs)) - 1, int(ceil(bl.end.x / cs)) + 2):
+			var lx: float = (float(kx) + 0.5) * cs
+			var ly: float = (float(ky) + 0.5) * cs
+			var gx := int(floor((body.position.x + lx * cr - ly * sr) / g.cell_size))
+			var gy := int(floor((body.position.y + lx * sr + ly * cr) / g.cell_size))
+			if gx >= 0 and gx < g.w and gy >= 0 and gy < g.h:
+				var mm: int = int(g.cells[gy * g.w + gx])
+				if mm > 0 and int(Materials.KIND[mm]) == Materials.KIND_LIQUID:
+					g.set_cell(gx, gy, Materials.EMPTY)
+					n += 1
+	return n
+
+
+func _wet_boat_world(rng_seed: int) -> Array:
+	var g := CAGrid.new(160, 120)
+	g.reset_rng(rng_seed)
+	var pair = _make_world(g)
+	var rw = pair[1]
+	await physics_frame
+	_tank_160(g)
+	rw.apply_to_grid(g)
+	g.tick()
+	var boat = rw.spawn_blob_cells(_boat_cells(30, 40, 40, 20, 5, 5, Materials.COPPER))
+	return [g, rw, pair[0], boat]
+
+
+func _step_world(g, rw, frames: int, tick_every: int = 2) -> void:
+	for f in range(frames):
+		if f % tick_every == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+
+
+func _test_real_grid_flooding() -> void:
+	print("[38] real-grid cavity flooding (alpha.7)")
+	# ── A) 마른 배: 정상적으로 뜨고, 공기실 격자에 배가 쓸어 담은 물이 있어도 침수로 세지 않는다
+	var w1 = await _wet_boat_world(48)
+	var g = w1[0]
+	var rw = w1[1]
+	var boat = w1[3]
+	check(boat != null, "실제 격자 침수 실험용 구리 U자 배 생성")
+	if boat == null:
+		w1[2].queue_free()
+		return
+	var info: Dictionary = boat.get_meta("info")
+	check(int(info.inner_cavity_count) > 200 and int(info.inner_cavity_count) < int(info.cavity_cells), "공기실 안쪽 칸(경계 한 겹 제외) 인식", "%d / %d" % [int(info.inner_cavity_count), int(info.cavity_cells)])
+	await _step_world(g, rw, 360)
+	var y_dry: float = boat.position.y
+	var sub_dry: float = float(info.submerged)
+	check(y_dry > 52.0 and y_dry < 70.0, "마른 구리 U자 배가 물에 뜸", "y=%.1f" % y_dry)
+	check(int(info.actual_wet_count) == 0, "뜬 마른 배: 공기실에 배가 쓸어 담은 물은 있어도 침수 0", "wet=%d scoop=%d" % [int(info.actual_wet_count), int(info.scoop_cells.size())])
+	check(int(info.flooded) == 0 and sub_dry > 0.45 and sub_dry < 0.65, "마른 배 흘수 평형·오버플로 침수 0", "sub=%.2f flooded=%d" % [sub_dry, int(info.flooded)])
+	var scoop_water := 0
+	for key in info.cavity_set.keys():
+		var lx0: float = (float(key.x) + 0.5) * float(info.cell_size)
+		var ly0: float = (float(key.y) + 0.5) * float(info.cell_size)
+		var gx0 := int(floor((boat.position.x + lx0) / g.cell_size))
+		var gy0 := int(floor((boat.position.y + ly0) / g.cell_size))
+		if gx0 >= 0 and gx0 < g.w and gy0 >= 0 and gy0 < g.h and int(g.cells[gy0 * g.w + gx0]) == Materials.WATER:
+			scoop_water += 1
+	check(scoop_water > 0 and int(info.actual_wet_count) == 0, "공기실 격자에 물이 실제로 있지만 '마른 배'로 정확히 구분", "물 %d칸/wet %d" % [scoop_water, int(info.actual_wet_count)])
+	w1[2].queue_free()
+	await process_frame
+	await process_frame
+
+	# ── B) 위에서 물 붓기: 뱃전 위로 물을 떨어뜨리면 공기실 격자에 들어와 침수로 잡히고 흘수가 깊어진다
+	var w2 = await _wet_boat_world(50)
+	g = w2[0]
+	rw = w2[1]
+	boat = w2[3]
+	info = boat.get_meta("info")
+	await _step_world(g, rw, 360)
+	y_dry = boat.position.y
+	var rim_top := int(floor(boat.position.y - 10.0))
+	var poured := 0
+	for k in range(4):
+		for x in range(44, 56):
+			g.set_cell(x, rim_top - 2, Materials.WATER)
+			poured += 1
+		for f in range(2):
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+			await physics_frame
+	await _step_world(g, rw, 140)
+	var y_pour: float = boat.position.y
+	check(int(info.actual_wet_count) > 0, "위에서 부은 물이 공기실 격자에 들어와 침수로 감지됨", "wet=%d poured=%d" % [int(info.actual_wet_count), poured])
+	check(y_pour > y_dry + 0.05 and y_pour < 92.0, "물이 들어온 만큼 배가 더 깊이 잠김", "y %.2f → %.2f wet=%d" % [y_dry, y_pour, int(info.actual_wet_count)])
+	check(int(info.flooded) == 0, "물을 조금 부은 것으로는 오버플로 타이머 침수는 아직 0", "flooded=%d" % int(info.flooded))
+	# ── C) 지우개로 공기실의 물을 빼면 부력 회복 — 마른 배로 돌아온다
+	var erased := _cavity_erase_cells(g, boat)
+	await _step_world(g, rw, 240)
+	check(erased > 0 and int(info.actual_wet_count) == 0, "공기실의 물을 빼면 침수 0으로 돌아와 부력 회복", "뺀 칸=%d wet=%d" % [erased, int(info.actual_wet_count)])
+	check(absf(float(info.submerged) - sub_dry) < 0.1 and boat.position.y < 78.0, "물을 빼면 마른 배 흘수로 돌아와 떠 있음", "sub %.2f → %.2f y=%.1f" % [sub_dry, float(info.submerged), boat.position.y])
+	w2[2].queue_free()
+	await process_frame
+	await process_frame
+
+	# ── D) 반쯤 채우기: 공기실 아래쪽에 물을 채우면 흘수가 깊어지되 아직 뜬다
+	var w3 = await _wet_boat_world(51)
+	g = w3[0]
+	rw = w3[1]
+	boat = w3[3]
+	info = boat.get_meta("info")
+	await _step_world(g, rw, 360)
+	y_dry = boat.position.y
+	sub_dry = float(info.submerged)
+	var n_half := _cavity_fill_cells(g, boat, Materials.WATER, -2)
+	check(n_half > 100, "공기실 아래쪽에 물 채우기", "%d칸" % n_half)
+	await _step_world(g, rw, 160)
+	check(int(info.actual_wet_count) > 0, "채운 물이 침수로 감지됨", "wet=%d" % int(info.actual_wet_count))
+	check(boat.position.y > y_dry + 0.1 and boat.position.y < y_dry + 9.0, "반쯤 차면 흘수가 깊어지되 아직 가라앉지 않음", "y %.2f → %.2f sub=%.2f" % [y_dry, boat.position.y, float(info.submerged)])
+	check(boat.position.y < 100.0, "반쯤 찬 배는 아직 물 위에 떠 있음", "y=%.1f" % boat.position.y)
+	w3[2].queue_free()
+	await process_frame
+	await process_frame
+
+	# ── E) 가득 채우기: 뱃전 위로 계속 물을 부어 공기실을 가득 채우면 부력을 잃고 가라앉는다
+	var w4 = await _wet_boat_world(52)
+	g = w4[0]
+	rw = w4[1]
+	boat = w4[3]
+	info = boat.get_meta("info")
+	await _step_world(g, rw, 360)
+	y_dry = boat.position.y
+	rim_top = int(floor(y_dry - 10.0))
+	var poured_full := 0
+	for k in range(28):
+		for x in range(42, 55):
+			g.set_cell(x, rim_top - 2, Materials.WATER)
+			poured_full += 1
+		rw.apply_to_grid(g)
+		g.tick()
+		rw.interact_with_grid(g)
+		for f in range(2):
+			await physics_frame
+	var wet_peak := 0
+	for f in range(360):
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+		wet_peak = maxi(wet_peak, int(info.actual_wet_count))
+	check(poured_full > 300, "뱃전 위로 물을 부어 가득 채우기", "%d칸" % poured_full)
+	check(wet_peak > 100, "가득 찬 공기실이 침수로 계산됨", "wet_peak=%d" % wet_peak)
+	check(boat.position.y > 95.0, "가득 차면 부력을 잃고 가라앉음", "y=%.1f" % boat.position.y)
+	w4[2].queue_free()
+	await process_frame
+	await process_frame
+
+	# ── F) 산성액(ACID)도 액체 침수로 감지되는지(다른 우물 재질)
+	var w5 = await _wet_boat_world(53)
+	g = w5[0]
+	rw = w5[1]
+	boat = w5[3]
+	info = boat.get_meta("info")
+	await _step_world(g, rw, 360)
+	_cavity_erase_cells(g, boat)
+	await _step_world(g, rw, 30)
+	var n_acid := _cavity_fill_cells(g, boat, Materials.ACID, -2)
+	await _step_world(g, rw, 12)
+	var has_acid := false
+	for mk in info.wet_map.values():
+		if int(mk) == Materials.ACID:
+			has_acid = true
+			break
+	check(n_acid > 0 and int(info.actual_wet_count) > 0 and has_acid, "산성액(ACID)도 액체 침수로 감지·재질 기록", "wet=%d" % int(info.actual_wet_count))
+	w5[2].queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 39 중력 물체 그리기 잔해 0 (alpha.7)
+
+func _grid_material_count(main, m: int) -> int:
+	var n := 0
+	var cells: PackedByteArray = main.grid.cells
+	for i in range(cells.size()):
+		if int(cells[i]) == m:
+			n += 1
+	return n
+
+
+func _test_gravity_draw_residue() -> void:
+	print("[39] gravity draw residue (alpha.7)")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	main.paused = true
+	await process_frame
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	main._on_tab_pressed("metals")
+	main._select_tool("mat_%d" % Materials.COPPER)
+	main._on_draw_mode_pressed(1)
+	main._on_brush_size_pressed(0)
+	check(main._use_blob_draw(), "중력 물체 + 구리 + 작은 붓 → blob 그리기 모드")
+	main._perform_clear_all()
+	# 1) 소수점 좌표 + 빠른 스윕(먼 점프 포함): 예전에는 스탬프 가장자리 칸이 기록에서 빠져 공중 잔해로 남았다
+	main._on_pointer_pressed(Vector2(20.3, 16.7))
+	for i in range(1, 26):
+		var p := Vector2(20.3 + i * 2.1, 16.7 + sin(i * 0.4) * 3.0)
+		main._on_pointer_dragged(p, Vector2(2.1, 0.0))
+	main._on_pointer_dragged(Vector2(128.6, 28.4), Vector2(70.0, 8.0))
+	main._on_pointer_released(Vector2(128.6, 28.4))
+	check(main.rigid.get_dynamic_count() >= 1, "빠른 스윕 획이 중력 물체(blob)로 변환됨", "bodies=%d" % main.rigid.get_dynamic_count())
+	var residue1 := _grid_material_count(main, Materials.COPPER)
+	check(residue1 == 0, "빠른 스윕 획: 격자에 고정 구리 픽셀 잔해 0칸", "남은 구리=%d" % residue1)
+	var total_px := 0
+	for b in main.rigid.get_bodies():
+		var bi: Dictionary = b.get_meta("info")
+		total_px += bi.pixels.size()
+	check(total_px > 100, "획의 모든 픽셀이 blob으로 보존됨", "px=%d" % total_px)
+	# 2) 끊긴 획 + 작은 점(한 번 탭) 포함 — 각각 중력 물체로 변환되고 잔해 0
+	main._perform_clear_all()
+	main._on_pointer_pressed(Vector2(40.4, 30.2))
+	for i in range(1, 6):
+		main._on_pointer_dragged(Vector2(40.4 + i * 2.0, 30.2), Vector2(2.0, 0.0))
+	main._on_pointer_released(Vector2(50.4, 30.2))
+	var after_a: int = main.rigid.get_dynamic_count()
+	main._on_pointer_pressed(Vector2(100.7, 25.3))
+	main._on_pointer_released(Vector2(100.7, 25.3))
+	var after_b: int = main.rigid.get_dynamic_count()
+	check(after_a >= 1 and after_b == after_a + 1, "끊긴 획 + 1방울 점이 각각 중력 물체로 변환", "bodies=%d → %d" % [after_a, after_b])
+	var residue2 := _grid_material_count(main, Materials.COPPER)
+	check(residue2 == 0, "끊긴 획·작은 점: 격자에 고정 구리 잔해 0칸", "남은 구리=%d" % residue2)
+	for f in range(60):
+		if f % 2 == 0:
+			main._simulate_tick()
+		await physics_frame
+	var air_residue := 0
+	for yy in range(10, 40):
+		for xx in range(0, 160):
+			if int(main.grid.cells[yy * main.grid.w + xx]) == Materials.COPPER:
+				air_residue += 1
+	check(air_residue == 0, "60물리프레임 뒤 공중(그렸던 위치)에 고정 구리 잔해 0칸", "air=%d" % air_residue)
+	check(_grid_material_count(main, Materials.COPPER) == 0, "격자 전체 고정 구리 잔해 0칸", "%d" % _grid_material_count(main, Materials.COPPER))
+	# 3) 터치 취소로 획이 끊기면 미리보기 픽셀까지 지운다(잔상 0)
+	main._perform_clear_all()
+	main._on_pointer_pressed(Vector2(60.2, 20.5))
+	main._on_pointer_dragged(Vector2(90.6, 22.1), Vector2(30.0, 1.6))
+	check(_grid_material_count(main, Materials.COPPER) > 0, "그리는 중에는 미리보기 픽셀이 격자에 보임")
+	main._on_pointer_cancelled()
+	check(_grid_material_count(main, Materials.COPPER) == 0 and main.rigid.get_dynamic_count() == 0, "터치 취소 시 미리보기 픽셀 잔상 0칸·강체 0개")
+	# 4) 획 도중 도구 전환: 미리보기 픽셀 정리
+	main._on_pointer_pressed(Vector2(70.1, 18.9))
+	main._on_pointer_dragged(Vector2(95.4, 20.2), Vector2(25.0, 1.3))
+	main._select_tool("mat_%d" % Materials.IRON)
+	check(_grid_material_count(main, Materials.COPPER) == 0 and main.rigid.get_dynamic_count() == 0, "획 도중 도구 전환 시 미리보기 픽셀 잔상 0칸")
 	main.queue_free()
 	await process_frame
 	await process_frame

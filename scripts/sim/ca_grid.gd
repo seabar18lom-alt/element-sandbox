@@ -384,14 +384,17 @@ func clear_solid() -> void:
 	_has_solid = false
 
 
-func mark_solid(i: int) -> void:
+## 반환값: 0 = 칸이 비었거나 밀어낼 입자 없음, 1 = 입자가 선체 칸에 갇힘(주변에 빈칸 없음, 배 바깥 물),
+## 2 = 공기실 쪽으로는 밀지 않음(push_block 때문에 못 밀어냄 — 배 안쪽 물).
+func mark_solid(i: int, push_block = null) -> int:
 	if solid[i] != 0:
-		return
+		return 0
 	solid[i] = 1
 	_solid_marked.append(i)
 	_has_solid = true
 	if cells[i] != EMPTY:
-		_push_out(i)
+		return _push_out(i, push_block)
+	return 0
 
 
 func is_solid(x: int, y: int) -> bool:
@@ -402,9 +405,13 @@ func is_solid(x: int, y: int) -> bool:
 
 ## 강체가 밀고 들어온 칸의 입자를 가까운 빈 칸으로 밀어낸다.
 ## 단단한 칸(solid)을 만나면 그 방향으로는 멈춘다 — 배 밑바닥을 뚫고 공기실로 물이 텔레포트하지 않게.
-func _push_out(i: int) -> void:
+## push_block(선택, Dictionary): 이번 강체의 공기실 칸 번호 집합. 그쪽으로는 밀어내지 않는다(alpha.7) —
+## 배가 물에 잠기며 밀어낸 물이 바닥을 타고 공기실 안으로 거꾸로 밀려 들어가던 것을 막는다.
+## 배 안의 물은 위에서 넘치거나 물을 부을 때만 들어온다.
+func _push_out(i: int, push_block = null) -> int:
 	var x := i % w
 	var y := i / w
+	var blocked := false
 	# 위로 1~4칸 (단단한 칸을 만나면 중단)
 	for up in range(1, 5):
 		var ny := y - up
@@ -413,9 +420,12 @@ func _push_out(i: int) -> void:
 		var j := ny * w + x
 		if solid[j] != 0:
 			break
+		if push_block != null and push_block.has(j):
+			blocked = true
+			break
 		if cells[j] == EMPTY:
 			_move(i, j)
-			return
+			return 0
 	# 옆으로 1~2칸
 	for dx in [-1, 1]:
 		for dy in range(-1, 2):
@@ -424,9 +434,12 @@ func _push_out(i: int) -> void:
 			if nx < 0 or nx >= w or ny2 < 0 or ny2 >= h:
 				continue
 			var j2: int = ny2 * w + nx
+			if push_block != null and push_block.has(j2):
+				blocked = true
+				continue
 			if solid[j2] == 0 and cells[j2] == EMPTY:
 				_move(i, j2)
-				return
+				return 0
 	# 아래로 1~4칸 (단단한 칸을 만나면 중단)
 	for down in range(1, 5):
 		var ny3 := y + down
@@ -435,16 +448,22 @@ func _push_out(i: int) -> void:
 		var j3 := ny3 * w + x
 		if solid[j3] != 0:
 			break
+		if push_block != null and push_block.has(j3):
+			blocked = true
+			break
 		if cells[j3] == EMPTY:
 			_move(i, j3)
-			return
+			return 0
 	# 자리를 못 찾으면 입자를 지우지 않고 그 칸에 둔다(강체가 비키면 다시 움직인다).
+	return 2 if blocked else 1
 
 
 # ---------------------------------------------------------------- 그리기(붓)
 
 ## 원형 붓으로 칠한다. 반환값: 바뀐 칸 수.
-func paint_circle(center: Vector2, material: int, radius: float) -> int:
+## collect(선택, Dictionary) 를 넘기면 이번에 칠해진(또는 이미 같은 재질이라 남아 있는) 칸 번호를
+## 빠짐없이 담는다(alpha.7 — 중력 물체 획에서 칠한 칸과 기록 칸이 어긋나 잔해가 남던 문제 수정).
+func paint_circle(center: Vector2, material: int, radius: float, collect = null) -> int:
 	var cx := int(round(center.x))
 	var cy := int(round(center.y))
 	var r := int(ceil(radius))
@@ -466,6 +485,8 @@ func paint_circle(center: Vector2, material: int, radius: float) -> int:
 			var i := row + xx
 			if solid[i] != 0 and material != EMPTY:
 				continue
+			if collect != null:
+				collect[i] = material
 			var cur := cells[i]
 			if cur == material:
 				if material == FIRE or material == SMOKE or material == STEAM:
