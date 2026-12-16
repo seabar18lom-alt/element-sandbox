@@ -2,6 +2,7 @@ extends SceneTree
 ## 실제 화면 캡처 (Xvfb + OpenGL). godot --path . -s res://tools/capture.gd
 
 const Materials = preload("res://scripts/sim/materials.gd")
+const SaveSystem = preload("res://scripts/sim/save_system.gd")
 
 var main: Node = null
 var shot_index := 0
@@ -151,12 +152,77 @@ func _run() -> void:
 	for i in range(200):
 		main._simulate_tick()
 	await _wait(0.5)
-	for b in main._tool_grid.get_children():
-		print("DBG btn ", b.text, " min=", b.get_combined_minimum_size(), " theme_min=", b.get_theme_font("font").get_string_size(b.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 14))
-	print("DBG tab ", main._tab_buttons["elements"].get_combined_minimum_size())
-	print("DBG side=", main._side_slot.get_combined_minimum_size(), " bottom=", main._bottom_slot.get_combined_minimum_size(), " palette_min=", main._palette_panel.get_combined_minimum_size(), " scroll_min=", main._tool_scroll.get_combined_minimum_size(), " grid_min=", main._tool_grid.get_combined_minimum_size())
-	print("DBG main.size=", main.size, " root=", root.size, " palette=", main._palette_panel.size, " toolscroll=", main._tool_scroll.size, " grid=", main._tool_grid.size)
 	await _shot("07_portrait_pot")
+
+	# 10. alpha.4 — 기어 트레인 & 전자석 크레인 (가로)
+	root.size = Vector2i(1280, 720)
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	main._canvas.reset_view()
+	main._on_tab_pressed("machine")
+	main._on_preset_selected(5)
+	main._preset_option.selected = 5
+	for i in range(130):
+		main._simulate_tick()
+	main._canvas.reset_view()
+	_zoom_to(main, 1.35, Vector2(58.0, 76.0))
+	await _wait(0.4)
+	await _shot("11_gear_crane")
+
+	# 11. 상자를 위까지 들어올린 뒤 전자석 계기판
+	for i in range(430):
+		main._simulate_tick()
+	main._on_tab_pressed("rigid")
+	main._select_tool("pick")
+	var magp: Vector2 = main.machines.magnets[0].pos
+	main._on_pointer_pressed(magp)
+	main._on_pointer_released(magp)
+	main._canvas.reset_view()
+	_zoom_to(main, 1.15, Vector2(62.0, 62.0))
+	await _wait(0.5)
+	await _shot("12_crane_lifted_magnet_panel")
+
+	# 12. 모터 계기판 + 기어 트레인 확대
+	main._on_pointer_pressed(Vector2(40.0, 40.0))
+	main._on_pointer_released(Vector2(40.0, 40.0))
+	_zoom_to(main, 2.0, Vector2(54.0, 52.0))
+	await _wait(0.5)
+	await _shot("13_motor_panel_gear_train")
+
+	# 13. 기어 계기판(기어비·토크)
+	main._on_pointer_pressed(Vector2(52.8, 40.0))
+	main._on_pointer_released(Vector2(52.8, 40.0))
+	await _wait(0.4)
+	await _shot("14_gear_panel_ratio")
+
+	# 14. 저장·불러오기 3슬롯 대화상자
+	main._canvas.reset_view()
+	main._on_machine_close()
+	main._save_slot(1)
+	main._on_preset_selected(1)
+	for i in range(30):
+		main._simulate_tick()
+	main._save_slot(2)
+	main._load_slot(1)
+	main._on_save_dialog_pressed()
+	await _wait(0.4)
+	await _shot("15_save_slots")
+	main._on_save_dialog_close()
+	SaveSystem.delete_slot(1)
+	SaveSystem.delete_slot(2)
+
+	# 15. 세로 화면 — 기계·전기 탭 + 크레인
+	root.size = Vector2i(720, 1280)
+	main.size = Vector2(720, 1280)
+	main._apply_layout()
+	main._on_tab_pressed("machine")
+	main._on_preset_selected(5)
+	main._preset_option.selected = 5
+	for i in range(280):
+		main._simulate_tick()
+	main._canvas.reset_view()
+	await _wait(0.5)
+	await _shot("16_portrait_machine_crane")
 
 	print("DONE shots=", shot_index)
 	quit(0)

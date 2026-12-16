@@ -576,6 +576,88 @@ func _liquid_fraction(info: Dictionary, pos: Vector2, _rot: float) -> float:
 	return clampf((bottom - float(table)) / h, 0.0, 1.0)
 
 
+# ---------------------------------------------------------------- 저장 / 불러오기 (alpha.4)
+
+## 강체·플랫폼·바닥 재질을 저장용 딕셔너리로 만든다.
+func to_save_dict() -> Dictionary:
+	var bodies: Array = []
+	for b in _dynamic:
+		if not is_instance_valid(b):
+			continue
+		var info: Dictionary = b.get_meta("info")
+		bodies.append({
+			"shape": String(info.shape),
+			"kind": String(info.kind),
+			"variant": String(info.variant),
+			"size": [float(info.size.x), float(info.size.y)],
+			"radius": float(info.radius),
+			"material": int(info.material),
+			"label": String(info.label),
+			"pos": [b.position.x, b.position.y],
+			"rot": b.rotation,
+			"lin": [b.linear_velocity.x, b.linear_velocity.y],
+			"ang": b.angular_velocity,
+		})
+	var platforms: Array = []
+	for e in _static_rects:
+		if e.kind == "platform":
+			var r: Rect2 = e.rect
+			platforms.append({
+				"rect": [r.position.x, r.position.y, r.size.x, r.size.y],
+				"material": int(e.material),
+			})
+	return {
+		"bodies": bodies,
+		"platforms": platforms,
+		"ground_material": int(_ground_entry.get("material", STONE)),
+	}
+
+
+func _arr_vec2(a, fallback: Vector2 = Vector2.ZERO) -> Vector2:
+	if typeof(a) == TYPE_ARRAY and a.size() >= 2:
+		return Vector2(float(a[0]), float(a[1]))
+	return fallback
+
+
+## 저장 딕셔너리로부터 강체·플랫폼을 복원한다.
+func from_save_dict(d: Dictionary) -> bool:
+	if not d.has("bodies"):
+		return false
+	ensure_world()
+	clear_all()
+	var platforms: Array = d.get("platforms", [])
+	for pf in platforms:
+		var rr = pf.get("rect", [0.0, 0.0, 0.0, 0.0])
+		if typeof(rr) != TYPE_ARRAY or rr.size() < 4:
+			continue
+		var left := float(rr[0])
+		var top := float(rr[1])
+		var cy := top + float(rr[3]) * 0.5
+		spawn_floor(Vector2(left, cy), Vector2(left + float(rr[2]), cy), int(pf.get("material", STONE)))
+	for bd in d.get("bodies", []):
+		if typeof(bd) != TYPE_DICTIONARY:
+			continue
+		var pos := _arr_vec2(bd.get("pos", [0.0, 0.0]))
+		var mat := int(bd.get("material", WOOD))
+		var shape := String(bd.get("shape", "rect"))
+		var body: RigidBody2D = null
+		if shape == "circle":
+			body = spawn_ball(pos, String(bd.get("variant", "ball")), mat)
+		else:
+			var sz := _arr_vec2(bd.get("size", [12.0, 8.0]), Vector2(12.0, 8.0))
+			body = spawn_box(pos, sz, mat)
+		if body == null:
+			continue
+		body.position = pos
+		body.rotation = float(bd.get("rot", 0.0))
+		var lin := _arr_vec2(bd.get("lin", [0.0, 0.0]))
+		body.linear_velocity = lin
+		body.angular_velocity = float(bd.get("ang", 0.0))
+		body.sleeping = false
+	set_floor_material(int(d.get("ground_material", STONE)))
+	return true
+
+
 # ---------------------------------------------------------------- 계기판
 
 func get_energy(body: RigidBody2D) -> Dictionary:

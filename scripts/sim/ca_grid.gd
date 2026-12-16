@@ -1312,6 +1312,86 @@ func _count(m: int, d: int) -> void:
 			active_count += d
 
 
+# ---------------------------------------------------------------- 저장 / 불러오기 (alpha.4)
+
+## 저장용 딕셔너리. 큰 배열은 base64로 묶어 JSON 크기를 줄인다.
+## cells(종류) · life(수명) · steam_dir(증기 진행 방향) · temp(온도) · 진공 여부.
+func to_save_dict() -> Dictionary:
+	return {
+		"cells": Marshalls.raw_to_base64(cells),
+		"life": Marshalls.raw_to_base64(life),
+		"steam_dir": Marshalls.raw_to_base64(steam_dir),
+		"temp": Marshalls.raw_to_base64(temp.to_byte_array()),
+		"in_vacuum": in_vacuum,
+		"tick_count": tick_count,
+	}
+
+
+## 저장 딕셔너리로부터 격자 상태를 복원한다. 형식이 맞지 않으면 false.
+func load_save_dict(d: Dictionary) -> bool:
+	if not d.has("cells"):
+		return false
+	var c: PackedByteArray = Marshalls.base64_to_raw(String(d.get("cells", "")))
+	if c.size() != N:
+		return false
+	var lf: PackedByteArray = Marshalls.base64_to_raw(String(d.get("life", "")))
+	var sd: PackedByteArray = Marshalls.base64_to_raw(String(d.get("steam_dir", "")))
+	var tb: PackedByteArray = Marshalls.base64_to_raw(String(d.get("temp", "")))
+	cells = c
+	if lf.size() == N:
+		life = lf
+	else:
+		life.resize(N)
+		life.fill(0)
+	if sd.size() == N:
+		steam_dir = sd
+	else:
+		steam_dir.resize(N)
+		steam_dir.fill(0)
+	if tb.size() == N * 4:
+		temp = tb.to_float32_array()
+	else:
+		temp.resize(N)
+		temp.fill(AMBIENT)
+	in_vacuum = bool(d.get("in_vacuum", false))
+	if in_vacuum:
+		wind = Vector2.ZERO
+	tick_count = int(d.get("tick_count", 0))
+	moved.fill(0)
+	solid.fill(0)
+	_solid_marked.clear()
+	_has_solid = false
+	col_surface.fill(999)
+	surface_y = 999
+	hot_list = PackedInt32Array()
+	recount_all()
+	return true
+
+
+## 격자 배열에서 각종 개수와 활성 청크를 다시 센다(불러오기 직후용).
+func recount_all() -> void:
+	powder_count = 0
+	liquid_count = 0
+	gas_count = 0
+	fire_count = 0
+	static_count = 0
+	active_count = 0
+	max_temp = AMBIENT
+	for i in range(N):
+		var m := cells[i]
+		if m == EMPTY:
+			continue
+		_count(m, 1)
+		if temp[i] > max_temp:
+			max_temp = temp[i]
+	# 한 번 전체를 돌려 현재 상태를 다시 잡는다.
+	chunk_active.fill(1)
+	chunk_next.fill(1)
+	heat_active.fill(1)
+	heat_next.fill(1)
+	moved.fill(0)
+
+
 # ---------------------------------------------------------------- 화면용 RGB 버퍼
 
 ## cells[] + 온도를 RGB8 버퍼(rgb_buffer)로 바꾼다. ImageTexture 갱신용.

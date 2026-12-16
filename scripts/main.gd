@@ -1,22 +1,25 @@
 extends Control
-## Sandbox Lab — alpha.2 메인 화면.
-## 위: 제목·HUD / 왼쪽(가로) 또는 아래(세로): 카테고리 팔레트 / 가운데: 실험 캔버스 / 아래: 재생·배속·매질·프리셋.
+## Sandbox Lab — alpha.4 메인 화면.
+## 위: 제목·HUD / 왼쪽(가로) 또는 아래(세로): 카테고리 팔레트 / 가운데: 실험 캔버스 / 아래: 재생·배속·매질·프리셋·저장.
 ##
-## alpha.2에서 늘어난 원소·재질을 4개 카테고리 탭(원소 / 금속·고체 / 도구·강체 / 매질)으로 나눠
-## 엄지 터치 영역을 유지한다. 세로 화면에서는 팔레트가 캔버스 아래로 내려간다.
+## alpha.4에서 5번째 탭 `기계·전기`(모터 3종·기어 3종·전선·전지·스위치·전자석)와 저장/불러오기 3슬롯을 더했다.
+## 기존 4탭 구성은 그대로 두고, 탭 그리드 아래에 `기계·전기` 탭을 전체 너비로 붙인다.
 
 const Materials = preload("res://scripts/sim/materials.gd")
 const CAGrid = preload("res://scripts/sim/ca_grid.gd")
 const Medium = preload("res://scripts/sim/medium.gd")
 const RigidWorld = preload("res://scripts/sim/rigid_world.gd")
+const MachineWorld = preload("res://scripts/sim/machine_world.gd")
+const SaveSystem = preload("res://scripts/sim/save_system.gd")
 const CanvasViewScript = preload("res://scripts/ui/canvas_view.gd")
 const EnergyPanelScript = preload("res://scripts/ui/energy_panel.gd")
+const MachinePanelScript = preload("res://scripts/ui/machine_panel.gd")
 const ThemeBuilder = preload("res://scripts/ui/theme_builder.gd")
 
 const CA_W := 160
 const CA_H := 120
 const TICK_HZ := 30.0
-const VERSION_TEXT := "v0.1.0-alpha.3"
+const VERSION_TEXT := "v0.1.0-alpha.4"
 const BRUSH_SIZES := [3.0, 6.0, 11.0]
 const BRUSH_NAMES := ["작게", "보통", "크게"]
 const BOX_SIZE := Vector2(12.0, 8.0)
@@ -28,11 +31,13 @@ const PRESET_NAMES := [
 	"재질 부력 비교",
 	"진공에서는 불이 꺼짐",
 	"증류 실험(기울어진 냉각관)",
+	"기어 트레인 & 전자석 크레인",
 ]
 
 # 모델
 var grid: CAGrid
 var rigid: RigidWorld
+var machines: Node
 var ca_image: Image
 var ca_texture: ImageTexture
 var _tex_dirty := true
@@ -55,18 +60,27 @@ var _tick_ms_avg := 0.0
 var _medium_level := Medium.Level.NORMAL
 
 var _selected_body: RigidBody2D = null
+var _selected_machine: Dictionary = {}
 var _drag_body: RigidBody2D = null
 var _grab_offset := Vector2.ZERO
 var _last_stroke_world := Vector2.ZERO
 var _floor_start := Vector2.ZERO
 var _floor_end := Vector2.ZERO
 var _is_portrait := false
+var _wire_pending := false
+var _wire_start := Vector2.ZERO
+var _wire_start_link: Dictionary = {}
 
 # UI 참조
 var _hud_label: Label
 var _canvas: Control
 var _canvas_holder: Control
 var _energy_panel: PanelContainer
+var _machine_panel: PanelContainer
+var _save_button: Button
+var _save_dialog: PanelContainer
+var _slot_labels: Array[Label] = []
+var _save_dialog_title: Label
 var _pause_button: Button
 var _hint_label: Label
 var _notice_panel: PanelContainer
@@ -112,13 +126,19 @@ func _ready() -> void:
 	rigid.set_grid(grid)
 	rigid.set_medium(_medium_level)
 
+	machines = MachineWorld.new()
+	machines.name = "MachineWorld"
+	add_child(machines)
+	machines.set_rigid(rigid)
+	machines.set_grid(grid)
+
 	_build_ui()
 	_rebuild_tool_grid()
 	_sync_tool_buttons()
 	_select_tool("mat_1")
 	_select_medium(Medium.Level.NORMAL, false)
 	_apply_layout()
-	_show_notice("팔레트 탭에서 원소·금속·강체를 고르고 캔버스를 드래그해 보세요. 두 손가락으로 확대·이동할 수 있어요.")
+	_show_notice("팔레트 탭에서 원소·금속·강체·기계를 고르고 캔버스를 드래그해 보세요. 두 손가락으로 확대·이동할 수 있어요.")
 	set_process(true)
 
 
@@ -157,11 +177,29 @@ func _build_tool_defs() -> void:
 			"id": mid, "label": Medium.SHORT_NAMES[i], "kind": "medium", "medium": i,
 			"hint": "%s — %s" % [Medium.NAMES[i], Medium.DESCRIPTIONS[i]],
 		}
+	# 기계·전기 탭 (alpha.4)
+	var machine_ids: Array = []
+	var machine_tools := [
+		["gear_s", "기어 소 12T", "탭한 곳에 작은 기어(12T)를 고정 축으로 놓습니다. 맞물린 기어끼리 기어비로 회전이 전달됩니다."],
+		["gear_m", "기어 중 20T", "탭한 곳에 중간 기어(20T)를 놓습니다. 소(12T)→중(20T)은 감속·토크 증가, 반대는 가속입니다."],
+		["gear_l", "기어 대 32T", "탭한 곳에 큰 기어(32T)를 놓습니다. 중(20T)→대(32T)는 더 느리고 더 강한 회전이 됩니다."],
+		["motor_cont", "모터 연속", "연속 회전 모터를 놓습니다. 집기로 탭해 계기판에서 속도·토크·방향을 바꿉니다. 같은 자리의 기어를 돌립니다."],
+		["motor_servo", "모터 왕복", "왕복(서보) 모터를 놓습니다. 계기판에서 정한 각도(±범위) 사이를 오가며 기어를 앞뒤로 돌립니다."],
+		["motor_power", "모터 전원", "전원 제어 모터를 놓습니다. 전선이 없으면 자체 구동하고, 전선·스위치로 회로에 넣으면 스위치에 따라 켜지고 꺼집니다."],
+		["wire", "전선", "전기 부품을 차례로 두 번 탭해 전선으로 잇습니다. (전지→스위치→모터/전자석)"],
+		["battery", "전지", "탭한 곳에 전지(전원)를 놓습니다. 전선으로 이은 회로에 전류를 보냅니다."],
+		["switch", "스위치", "탭한 곳에 스위치를 놓습니다(처음엔 열림 OFF). 이미 있는 스위치를 탭하면 ON/OFF를 바꿉니다."],
+		["magnet", "전자석", "전자석을 놓습니다. 계기판에서 코일 감기 수(10~100턴)를 바꾸며, 턴수에 비례해 철(IRON)만 끌어당깁니다."],
+	]
+	for entry in machine_tools:
+		_tool_defs[entry[0]] = {"id": entry[0], "label": entry[1], "kind": "machine", "hint": entry[2]}
+		machine_ids.append(entry[0])
 	_tool_ids_by_tab = {
 		"elements": element_ids,
 		"metals": metal_ids,
 		"rigid": ["box", "ball", "floor", "pick", "erase", "wind"],
 		"medium": ["med_0", "med_1", "med_2", "med_3"],
+		"machine": machine_ids,
 	}
 
 
@@ -307,6 +345,19 @@ func _build_palette_panel() -> PanelContainer:
 		_tab_buttons[entry[0]] = b
 	_tab_buttons["elements"].button_pressed = true
 
+	# 5번째 탭: 기계·전기 (탭 그리드 아래 전체 너비)
+	var machine_tab := Button.new()
+	machine_tab.text = "기계·전기"
+	machine_tab.toggle_mode = true
+	machine_tab.button_group = tab_group
+	machine_tab.focus_mode = Control.FOCUS_NONE
+	machine_tab.custom_minimum_size = Vector2(0, 38)
+	machine_tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	machine_tab.add_theme_font_size_override("font_size", 14)
+	machine_tab.pressed.connect(_on_tab_pressed.bind("machine"))
+	vbox.add_child(machine_tab)
+	_tab_buttons["machine"] = machine_tab
+
 	# 도구 그리드 (스크롤)
 	_tool_scroll = ScrollContainer.new()
 	_tool_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -407,6 +458,7 @@ func _build_canvas_holder() -> Control:
 
 	_canvas = CanvasViewScript.new()
 	_canvas.rigid_world = rigid
+	_canvas.machine_world = machines
 	_canvas.ca_texture = ca_texture
 	_canvas.brush_radius = BRUSH_SIZES[_brush_index]
 	_canvas_holder.add_child(_canvas)
@@ -470,7 +522,106 @@ func _build_canvas_holder() -> Control:
 	_energy_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
 	_energy_panel.visible = false
 	_energy_panel.close_requested.connect(_on_energy_close)
+
+	# 기계 계기판(오른쪽 위 — 에너지 계기판과 같은 자리, 한 번에 하나만 보인다)
+	_machine_panel = MachinePanelScript.new()
+	_canvas_holder.add_child(_machine_panel)
+	_machine_panel.anchor_left = 1.0
+	_machine_panel.anchor_right = 1.0
+	_machine_panel.anchor_top = 0.0
+	_machine_panel.anchor_bottom = 0.0
+	_machine_panel.offset_left = -304.0
+	_machine_panel.offset_right = -10.0
+	_machine_panel.offset_top = 10.0
+	_machine_panel.offset_bottom = 10.0
+	_machine_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_machine_panel.grow_vertical = Control.GROW_DIRECTION_END
+	_machine_panel.visible = false
+	_machine_panel.close_requested.connect(_on_machine_close)
+	_machine_panel.action_requested.connect(_on_machine_action)
+
+	_build_save_dialog()
 	return _canvas_holder
+
+
+func _build_save_dialog() -> void:
+	_save_dialog = PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.055, 0.068, 0.098, 0.97)
+	sb.border_color = Color(0.28, 0.38, 0.56)
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(12)
+	sb.content_margin_left = 14
+	sb.content_margin_right = 14
+	sb.content_margin_top = 12
+	sb.content_margin_bottom = 12
+	_save_dialog.add_theme_stylebox_override("panel", sb)
+	_save_dialog.anchor_left = 0.5
+	_save_dialog.anchor_right = 0.5
+	_save_dialog.anchor_top = 0.5
+	_save_dialog.anchor_bottom = 0.5
+	_save_dialog.offset_left = -280.0
+	_save_dialog.offset_right = 280.0
+	_save_dialog.offset_top = 0.0
+	_save_dialog.offset_bottom = 0.0
+	_save_dialog.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_save_dialog.grow_vertical = Control.GROW_DIRECTION_BOTH
+	_save_dialog.mouse_filter = Control.MOUSE_FILTER_STOP
+	_save_dialog.visible = false
+	_canvas_holder.add_child(_save_dialog)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 8)
+	_save_dialog.add_child(vbox)
+
+	_save_dialog_title = Label.new()
+	_save_dialog_title.text = "저장 / 불러오기 — 슬롯 3개"
+	_save_dialog_title.add_theme_font_size_override("font_size", 18)
+	_save_dialog_title.add_theme_color_override("font_color", Color(0.55, 0.82, 1.0))
+	vbox.add_child(_save_dialog_title)
+
+	for slot in range(1, SaveSystem.SLOT_COUNT + 1):
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 6)
+		vbox.add_child(row)
+		var lbl := Label.new()
+		lbl.text = "슬롯 %d — 비어 있음" % slot
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		lbl.custom_minimum_size = Vector2(0, 44)
+		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		lbl.add_theme_font_size_override("font_size", 14)
+		row.add_child(lbl)
+		_slot_labels.append(lbl)
+		var save_btn := Button.new()
+		save_btn.text = "저장"
+		save_btn.focus_mode = Control.FOCUS_NONE
+		save_btn.custom_minimum_size = Vector2(68, 44)
+		save_btn.add_theme_font_size_override("font_size", 14)
+		save_btn.pressed.connect(_on_slot_save_pressed.bind(slot))
+		row.add_child(save_btn)
+		var load_btn := Button.new()
+		load_btn.text = "불러오기"
+		load_btn.focus_mode = Control.FOCUS_NONE
+		load_btn.custom_minimum_size = Vector2(92, 44)
+		load_btn.add_theme_font_size_override("font_size", 14)
+		load_btn.pressed.connect(_on_slot_load_pressed.bind(slot))
+		row.add_child(load_btn)
+
+	var hint := Label.new()
+	hint.text = "저장 파일: user://saves/slot_1.json ~ slot_3.json (원소 격자·매질·강체·기계 전체)"
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint.add_theme_font_size_override("font_size", 12)
+	hint.add_theme_color_override("font_color", ThemeBuilder.COL_MUTED)
+	vbox.add_child(hint)
+
+	var close_btn := Button.new()
+	close_btn.text = "닫기"
+	close_btn.focus_mode = Control.FOCUS_NONE
+	close_btn.custom_minimum_size = Vector2(0, 44)
+	close_btn.add_theme_font_size_override("font_size", 15)
+	close_btn.pressed.connect(_on_save_dialog_close)
+	vbox.add_child(close_btn)
 
 
 func _build_bottom_bar() -> PanelContainer:
@@ -558,6 +709,14 @@ func _build_bottom_bar() -> PanelContainer:
 		_preset_option.add_item(n)
 	_preset_option.item_selected.connect(_on_preset_selected)
 	hb.add_child(_preset_option)
+
+	_save_button = Button.new()
+	_save_button.text = "저장·불러오기"
+	_save_button.focus_mode = Control.FOCUS_NONE
+	_save_button.custom_minimum_size = Vector2(128, 44)
+	_save_button.add_theme_font_size_override("font_size", 14)
+	_save_button.pressed.connect(_on_save_dialog_pressed)
+	hb.add_child(_save_button)
 	return panel
 
 
@@ -660,6 +819,7 @@ func _select_tool(id: String) -> void:
 		return
 	var def: Dictionary = _tool_defs[id]
 	_current_tool = id
+	_cancel_wire_pending()
 	if def.kind == "material":
 		_current_material = int(def.material)
 	elif def.kind == "medium":
@@ -744,15 +904,14 @@ func _on_preset_pressed() -> void:
 
 
 func _apply_preset(index: int) -> void:
-	_selected_body = null
-	_drag_body = null
-	if _canvas != null:
-		_canvas.selected_body = null
-	if _energy_panel != null:
-		_energy_panel.visible = false
+	_clear_selection()
+	_cancel_wire_pending()
+	if _save_dialog != null:
+		_save_dialog.visible = false
 	_set_paused(false)
 	grid.clear()
 	rigid.clear_all()
+	machines.clear_all()
 	rigid.set_floor_material(RigidWorld.STONE)
 	match index:
 		1:
@@ -763,6 +922,8 @@ func _apply_preset(index: int) -> void:
 			_preset_vacuum_fire()
 		4:
 			_preset_distillation()
+		5:
+			_preset_gear_crane()
 		_:
 			rigid.preset_feather_iron()
 			_show_notice("깃털과 쇠공을 같은 높이에 놓았습니다. 매질을 바꾼 뒤 프리셋을 다시 골라 비교해 보세요.")
@@ -932,6 +1093,32 @@ func _on_fit_view_pressed() -> void:
 		_canvas.reset_view()
 
 
+## 기어 트레인 & 전자석 크레인 (alpha.4)
+## 전원 제어 모터 + 소→중→대 기어 트레인 + 스위치 + 윈치 전자석 + 철 상자.
+func _preset_gear_crane() -> void:
+	_select_medium(Medium.Level.NORMAL, false)
+	rigid.set_floor_material(RigidWorld.STONE)
+	# 1) 모터(전원 제어) — 소기어와 같은 축(40,40)
+	var motor: Dictionary = machines.add_motor(Vector2(40.0, 40.0), MachineWorld.MOTOR_POWERED)
+	motor.rpm = 40.0
+	motor.torque = 1.0
+	motor.direction = 1
+	# 2) 소 12T(r4.8) → 중 20T(r8.0) → 대 32T(r12.8) 수평 기어 트레인
+	machines.add_gear(Vector2(40.0, 40.0), 0)
+	machines.add_gear(Vector2(52.8, 40.0), 1)
+	machines.add_gear(Vector2(73.6, 40.0), 2)
+	# 3) 전원 회로: 전지 → 스위치 → 모터 · 전자석
+	var bat: Dictionary = machines.add_battery(Vector2(16.0, 52.0))
+	var sw: Dictionary = machines.add_switch(Vector2(28.0, 52.0), true)
+	machines.add_wire(bat.pos, sw.pos, "battery", 0, "switch", 0)
+	machines.add_wire(sw.pos, motor.pos, "switch", 0, "motor", 0)
+	# 4) 윈치 전자석(대기어 바로 아래에 매달림) + 바닥의 철 상자
+	var mag: Dictionary = machines.add_magnet(Vector2(73.6, 103.2), 60)
+	machines.add_wire(sw.pos, mag.pos, "switch", 0, "magnet", 0)
+	rigid.spawn_box(Vector2(73.6, 111.0), Vector2(12.0, 8.0), RigidWorld.IRON)
+	_show_notice("기어 트레인 & 전자석 크레인 — 스위치가 닫혀 있어 모터가 기어비(0.375×, 토크 2.67×)로 감속한 윈치를 돌리고, 전자석이 철 상자를 붙잡아 들어올립니다. 집기로 모터·기어·전자석·스위치를 눌러 값을 바꾸고, 스위치를 열면 전원이 끊겨 상자가 떨어집니다.")
+
+
 func _on_energy_close() -> void:
 	_selected_body = null
 	_drag_body = null
@@ -939,6 +1126,161 @@ func _on_energy_close() -> void:
 		_canvas.selected_body = null
 	if _energy_panel != null:
 		_energy_panel.visible = false
+
+
+func _on_machine_close() -> void:
+	_selected_machine = {}
+	if _canvas != null:
+		_canvas.selected_machine = {}
+	if _machine_panel != null:
+		_machine_panel.visible = false
+
+
+func _on_machine_action(action: String) -> void:
+	if _selected_machine.is_empty():
+		return
+	var data: Dictionary = machines.get_machine(_selected_machine)
+	if data.is_empty():
+		return
+	var kind := String(_selected_machine.get("kind", ""))
+	if kind == "motor":
+		match action:
+			"speed_dec":
+				data.rpm = clampf(float(data.rpm) - MachineWorld.MOTOR_RPM_STEP, MachineWorld.MOTOR_MIN_RPM, MachineWorld.MOTOR_MAX_RPM)
+			"speed_inc":
+				data.rpm = clampf(float(data.rpm) + MachineWorld.MOTOR_RPM_STEP, MachineWorld.MOTOR_MIN_RPM, MachineWorld.MOTOR_MAX_RPM)
+			"torque_dec":
+				data.torque = clampf(snappedf(float(data.torque) - MachineWorld.MOTOR_TORQUE_STEP, 0.1), MachineWorld.MOTOR_TORQUE_MIN, MachineWorld.MOTOR_TORQUE_MAX)
+			"torque_inc":
+				data.torque = clampf(snappedf(float(data.torque) + MachineWorld.MOTOR_TORQUE_STEP, 0.1), MachineWorld.MOTOR_TORQUE_MIN, MachineWorld.MOTOR_TORQUE_MAX)
+			"range_dec":
+				data.servo_range = clampf(float(data.servo_range) - MachineWorld.SERVO_RANGE_STEP, MachineWorld.SERVO_MIN_RANGE, MachineWorld.SERVO_MAX_RANGE)
+			"range_inc":
+				data.servo_range = clampf(float(data.servo_range) + MachineWorld.SERVO_RANGE_STEP, MachineWorld.SERVO_MIN_RANGE, MachineWorld.SERVO_MAX_RANGE)
+			"dir_toggle":
+				data.direction = -int(data.direction)
+	elif kind == "magnet":
+		match action:
+			"coil_dec":
+				data.turns = clampi(int(data.turns) - MachineWorld.COIL_STEP, MachineWorld.COIL_MIN, MachineWorld.COIL_MAX)
+			"coil_inc":
+				data.turns = clampi(int(data.turns) + MachineWorld.COIL_STEP, MachineWorld.COIL_MIN, MachineWorld.COIL_MAX)
+			"coil_min":
+				data.turns = MachineWorld.COIL_MIN
+			"coil_max":
+				data.turns = MachineWorld.COIL_MAX
+	elif kind == "switch":
+		if action == "switch_toggle":
+			data.closed = not bool(data.closed)
+	if _machine_panel != null:
+		_machine_panel.update_data(machines.describe(_selected_machine))
+
+
+# ---------------------------------------------------------------- 저장 / 불러오기 3슬롯 (alpha.4)
+
+func _on_save_dialog_pressed() -> void:
+	if _save_dialog == null:
+		return
+	_save_dialog.visible = not _save_dialog.visible
+	if _save_dialog.visible:
+		_refresh_slot_labels()
+
+
+func _on_save_dialog_close() -> void:
+	if _save_dialog != null:
+		_save_dialog.visible = false
+
+
+func _refresh_slot_labels() -> void:
+	for slot in range(1, SaveSystem.SLOT_COUNT + 1):
+		if slot - 1 >= _slot_labels.size():
+			break
+		var info: Dictionary = SaveSystem.slot_info(slot)
+		var lbl: Label = _slot_labels[slot - 1]
+		if bool(info.exists):
+			var t := str(info.saved_at)
+			lbl.text = "슬롯 %d — %s\n%s (%d 글자)" % [slot, t if t != "" else "저장됨", str(info.summary), int(info.bytes)]
+		else:
+			lbl.text = "슬롯 %d — 비어 있음" % slot
+
+
+func _on_slot_save_pressed(slot: int) -> void:
+	var res := _save_slot(slot)
+	_refresh_slot_labels()
+	_show_notice(String(res.get("message", "")))
+
+
+func _on_slot_load_pressed(slot: int) -> void:
+	var res := _load_slot(slot)
+	if bool(res.get("ok", false)) and _save_dialog != null:
+		_save_dialog.visible = false
+	_refresh_slot_labels()
+	_show_notice(String(res.get("message", "")))
+
+
+func _build_save_data() -> Dictionary:
+	var n_bodies := rigid.get_dynamic_count()
+	var n_machines: int = int(machines.motors.size()) + int(machines.gears.size()) + int(machines.wires.size()) + int(machines.switches.size()) + int(machines.batteries.size()) + int(machines.magnets.size())
+	return {
+		"save_version": SaveSystem.SAVE_VERSION,
+		"app_version": VERSION_TEXT,
+		"saved_at": Time.get_datetime_string_from_system(false, true),
+		"summary": "입자 %d · 강체 %d · 기계 %d · 매질 %s" % [grid.active_count, n_bodies, n_machines, Medium.NAMES[_medium_level]],
+		"medium": _medium_level,
+		"grid": grid.to_save_dict(),
+		"rigid": rigid.to_save_dict(),
+		"machines": machines.to_save_dict(),
+	}
+
+
+func _save_slot(slot: int) -> Dictionary:
+	return SaveSystem.save_slot(slot, _build_save_data())
+
+
+func _load_slot(slot: int) -> Dictionary:
+	var res: Dictionary = SaveSystem.load_slot(slot)
+	if not bool(res.get("ok", false)):
+		return res
+	var data: Dictionary = res.data
+	_apply_save_data(data)
+	res["message"] = "슬롯 %d를 불러왔습니다 (%s)." % [slot, str(data.get("summary", ""))]
+	return res
+
+
+func _apply_save_data(data: Dictionary) -> void:
+	_clear_selection()
+	_cancel_wire_pending()
+	var grid_ok: bool = grid.load_save_dict(data.get("grid", {}))
+	var rigid_ok: bool = rigid.from_save_dict(data.get("rigid", {}))
+	var machine_ok: bool = machines.from_save_dict(data.get("machines", {}))
+	_select_medium(clampi(int(data.get("medium", Medium.Level.NORMAL)), 0, 3), false)
+	if grid_ok:
+		grid.clear_solid()
+		rigid.apply_to_grid(grid)
+		machines.apply_to_grid(grid)
+	_tex_dirty = true
+	if not (grid_ok and rigid_ok and machine_ok):
+		_show_notice("저장 파일 일부를 읽지 못해 가능한 부분만 복원했습니다.")
+
+
+func _clear_selection() -> void:
+	_selected_body = null
+	_selected_machine = {}
+	_drag_body = null
+	if _canvas != null:
+		_canvas.selected_body = null
+		_canvas.selected_machine = {}
+	if _energy_panel != null:
+		_energy_panel.visible = false
+	if _machine_panel != null:
+		_machine_panel.visible = false
+
+
+func _cancel_wire_pending() -> void:
+	_wire_pending = false
+	_wire_start_link = {}
+	if _canvas != null:
+		_canvas.wire_preview_active = false
 
 
 func _on_notice_timeout() -> void:
@@ -976,6 +1318,12 @@ func _on_pointer_pressed(w: Vector2) -> void:
 	_canvas.floor_preview_active = false
 	_canvas.brush_radius = _current_brush_radius()
 
+	var def: Dictionary = _tool_defs.get(_current_tool, {})
+	if String(def.get("kind", "")) == "machine":
+		_handle_machine_tool(pos)
+		_canvas.queue_redraw()
+		return
+
 	if _is_paint_tool():
 		_canvas.brush_visible = true
 		_paint_stamp(pos)
@@ -999,6 +1347,8 @@ func _on_pointer_pressed(w: Vector2) -> void:
 func _on_pointer_dragged(w: Vector2, dw: Vector2) -> void:
 	var pos := _clamp_world(w)
 	_canvas.brush_world = pos
+	if _wire_pending:
+		_canvas.wire_preview_to = pos
 	if _is_paint_tool():
 		_paint_stroke_to(pos)
 	elif _current_tool == "wind":
@@ -1087,6 +1437,26 @@ func _place_ball(pos: Vector2) -> void:
 
 
 func _pick_at(w: Vector2) -> void:
+	var mhit: Dictionary = machines.machine_at(w)
+	if not mhit.is_empty():
+		_selected_machine = mhit
+		_selected_body = null
+		_drag_body = null
+		_canvas.selected_body = null
+		_canvas.selected_machine = mhit
+		_energy_panel.visible = false
+		_machine_panel.visible = true
+		_machine_panel.update_data(machines.describe(mhit))
+		var hkind := String(mhit.get("kind", ""))
+		if hkind == "gear":
+			_show_notice("기계 계기판이 열렸습니다. 기어를 누르면 RPM·기어비·출력 토크를 볼 수 있어요. 기어 자체는 고정 축이고, 모터로 구동됩니다.")
+		else:
+			_show_notice("기계 계기판이 열렸습니다. 아래 버튼으로 값을 바꾸면 바로 반영됩니다.")
+		return
+	if not _selected_machine.is_empty():
+		_selected_machine = {}
+		_canvas.selected_machine = {}
+		_machine_panel.visible = false
 	var b := rigid.body_at(w)
 	if b != null:
 		_selected_body = b
@@ -1117,6 +1487,87 @@ func _release_drag_body() -> void:
 	_drag_body = null
 
 
+# ---------------------------------------------------------------- 기계·전기 도구 (alpha.4)
+
+func _handle_machine_tool(pos: Vector2) -> void:
+	match _current_tool:
+		"gear_s":
+			machines.add_gear(pos, 0)
+			_show_notice("기어 소(12T)를 놓았습니다. 두 기어 중심 거리가 반지름의 합(오차 ±1.6칸)이면 맞물립니다.")
+		"gear_m":
+			machines.add_gear(pos, 1)
+			_show_notice("기어 중(20T)을 놓았습니다.")
+		"gear_l":
+			machines.add_gear(pos, 2)
+			_show_notice("기어 대(32T)를 놓았습니다.")
+		"motor_cont":
+			machines.add_motor(pos, MachineWorld.MOTOR_CONTINUOUS)
+			_show_notice("연속 회전 모터를 놓았습니다. 집기로 탭해 계기판에서 속도·토크·방향을 바꾸세요. 같은 자리에 기어를 놓으면 기어를 돌립니다.")
+		"motor_servo":
+			machines.add_motor(pos, MachineWorld.MOTOR_SERVO)
+			_show_notice("왕복(서보) 모터를 놓았습니다. 계기판에서 왕복 범위와 속도를 바꿉니다.")
+		"motor_power":
+			machines.add_motor(pos, MachineWorld.MOTOR_POWERED)
+			_show_notice("전원 제어 모터를 놓았습니다. 전선이 없으면 자체 구동하고, 전선·스위치로 이으면 스위치가 전원을 켜고 끕니다.")
+		"battery":
+			machines.add_battery(pos)
+			_show_notice("전지를 놓았습니다. 전선 도구로 스위치·모터·전자석에 이어 보세요.")
+		"switch":
+			var si: int = machines.switch_at(pos)
+			if si >= 0:
+				var sw: Dictionary = machines.switches[si]
+				sw.closed = not bool(sw.closed)
+				_show_notice("스위치 %d: %s" % [si + 1, "닫힘(ON) — 전류가 흐릅니다" if bool(sw.closed) else "열림(OFF) — 전류를 막습니다"])
+				if not _selected_machine.is_empty() and String(_selected_machine.get("kind", "")) == "switch" and int(_selected_machine.get("index", -1)) == si:
+					_machine_panel.update_data(machines.describe(_selected_machine))
+			else:
+				machines.add_switch(pos, false)
+				_show_notice("스위치를 놓았습니다(처음엔 열림 OFF). 다시 탭하거나 집기로 계기판에서 ON/OFF를 바꾸세요.")
+		"magnet":
+			machines.add_magnet(pos)
+			_show_notice("전자석을 놓았습니다. 집기로 탭해 코일 감기 수(10~100턴)를 바꾸세요. 통전되면 철(IRON)만 끌어당깁니다.")
+		"wire":
+			_handle_wire_tap(pos)
+
+
+func _handle_wire_tap(pos: Vector2) -> void:
+	if not _wire_pending:
+		var hit: Dictionary = machines.electrical_component_at(pos)
+		if not hit.is_empty():
+			_wire_start = machines.component_pos(String(hit.kind), int(hit.index))
+			_wire_start_link = hit
+		else:
+			_wire_start = pos
+			_wire_start_link = {}
+		_wire_pending = true
+		_canvas.wire_preview_active = true
+		_canvas.wire_preview_from = _wire_start
+		_canvas.wire_preview_to = pos
+		_show_notice("전선: 시작점을 잡았습니다. 이을 곳을 탭하세요(같은 곳을 다시 탭하면 취소).")
+		return
+	var hit2: Dictionary = machines.electrical_component_at(pos)
+	var end_pos: Vector2 = pos
+	if not hit2.is_empty():
+		end_pos = machines.component_pos(String(hit2.kind), int(hit2.index))
+	var same := false
+	if not hit2.is_empty() or not _wire_start_link.is_empty():
+		same = (String(hit2.get("kind", "")) == String(_wire_start_link.get("kind", "")) and int(hit2.get("index", -1)) == int(_wire_start_link.get("index", -1)))
+	else:
+		same = end_pos.distance_to(_wire_start) < 2.0
+	if same:
+		_cancel_wire_pending()
+		_show_notice("전선 연결을 취소했습니다.")
+		return
+	var a_kind := String(_wire_start_link.get("kind", ""))
+	var a_idx := int(_wire_start_link.get("index", -1))
+	var b_kind := String(hit2.get("kind", ""))
+	var b_idx := int(hit2.get("index", -1))
+	machines.add_wire(_wire_start, end_pos, a_kind, a_idx, b_kind, b_idx)
+	_wire_pending = false
+	_canvas.wire_preview_active = false
+	_show_notice("전선을 이었습니다. 스위치를 닫고 집기로 부품을 누르면 통전 상태를 볼 수 있습니다.")
+
+
 # ---------------------------------------------------------------- 매 프레임
 
 func _process(delta: float) -> void:
@@ -1134,6 +1585,7 @@ func _process(delta: float) -> void:
 		_refresh_ca_texture()
 	_guard_destroyed_grab()
 	_update_energy_panel()
+	_update_machine_panel()
 	_update_hud()
 
 
@@ -1152,6 +1604,9 @@ func _guard_destroyed_grab() -> void:
 func _simulate_tick() -> void:
 	var t0 := Time.get_ticks_usec()
 	rigid.apply_to_grid(grid)
+	if machines != null:
+		machines.apply_to_grid(grid)
+		machines.step(1.0 / TICK_HZ)
 	grid.tick()
 	rigid.interact_with_grid(grid)
 	var ms := float(Time.get_ticks_usec() - t0) / 1000.0
@@ -1183,6 +1638,24 @@ func _update_energy_panel() -> void:
 			_canvas.selected_body = null
 			_drag_body = null
 		_energy_panel.visible = false
+
+
+func _update_machine_panel() -> void:
+	if _machine_panel == null:
+		return
+	if _selected_machine.is_empty():
+		if _machine_panel.visible:
+			_machine_panel.visible = false
+		return
+	var data: Dictionary = machines.describe(_selected_machine)
+	if data.is_empty():
+		_selected_machine = {}
+		if _canvas != null:
+			_canvas.selected_machine = {}
+		_machine_panel.visible = false
+		return
+	_machine_panel.visible = true
+	_machine_panel.update_data(data)
 
 
 func _update_hud() -> void:
