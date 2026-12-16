@@ -132,7 +132,7 @@ const CONDUCT := [
 	0.06,  # OIL
 	0.03,  # GUNPOWDER
 	0.35,  # LAVA
-	0.08,  # STEAM
+	0.04,  # STEAM (기체는 열을 거의 옮기지 않는다)
 	0.25,  # ACID
 	1.00,  # HEATER
 ]
@@ -163,7 +163,7 @@ const THERMAL_RATE := [
 	0.30,  # OIL
 	0.05,  # GUNPOWDER
 	0.50,  # LAVA
-	0.45,  # STEAM
+	0.12,  # STEAM (관을 타고 흐르는 동안 온도를 유지)
 	0.35,  # ACID
 	0.95,  # HEATER
 ]
@@ -179,7 +179,7 @@ const SOURCE_TEMP := [
 const INITIAL_TEMP := [
 	20.0, 20.0, 20.0, 20.0, 20.0, 700.0, 120.0, 20.0,
 	20.0, 20.0, 20.0, 20.0, -6.0,
-	20.0, 20.0, 1200.0, 100.0, 20.0, 320.0,
+	20.0, 20.0, 1200.0, 110.0, 20.0, 320.0,
 ]
 
 const FLAMMABLE := [

@@ -16,7 +16,7 @@ const ThemeBuilder = preload("res://scripts/ui/theme_builder.gd")
 const CA_W := 160
 const CA_H := 120
 const TICK_HZ := 30.0
-const VERSION_TEXT := "v0.1.0-alpha.2"
+const VERSION_TEXT := "v0.1.0-alpha.3"
 const BRUSH_SIZES := [3.0, 6.0, 11.0]
 const BRUSH_NAMES := ["작게", "보통", "크게"]
 const BOX_SIZE := Vector2(12.0, 8.0)
@@ -27,6 +27,7 @@ const PRESET_NAMES := [
 	"구리 냄비 끓이기",
 	"재질 부력 비교",
 	"진공에서는 불이 꺼짐",
+	"증류 실험(기울어진 냉각관)",
 ]
 
 # 모델
@@ -760,6 +761,8 @@ func _apply_preset(index: int) -> void:
 			_preset_buoyancy()
 		3:
 			_preset_vacuum_fire()
+		4:
+			_preset_distillation()
 		_:
 			rigid.preset_feather_iron()
 			_show_notice("깃털과 쇠공을 같은 높이에 놓았습니다. 매질을 바꾼 뒤 프리셋을 다시 골라 비교해 보세요.")
@@ -816,6 +819,112 @@ func _preset_vacuum_fire() -> void:
 		for x in range(64, 72):
 			grid.set_cell(x, y, Materials.FIRE)
 	_show_notice("진공에서는 산소가 없어 불이 바로 꺼지고 나무로 옮겨붙지 않습니다. 매질을 '보통'으로 바꾸면 다시 타오릅니다.")
+
+
+## 점에서 꺾은선(관 중심선)까지의 최단 거리(칸 단위).
+func _dist_to_polyline(px: float, py: float, pts: Array) -> float:
+	var best := 1.0e9
+	var p := Vector2(px, py)
+	for k in range(pts.size() - 1):
+		var a: Vector2 = pts[k]
+		var b: Vector2 = pts[k + 1]
+		var ab := b - a
+		var l2 := ab.length_squared()
+		var t := 0.0
+		if l2 > 0.0001:
+			t = clampf((p - a).dot(ab) / l2, 0.0, 1.0)
+		var d := p.distance_to(a + ab * t)
+		if d < best:
+			best = d
+	return best
+
+
+## 꺾은선을 따라 속이 빈 유리관을 만든다.
+## 속은 거리장으로 파내고, 벽은 "속 칸의 8방향 이웃"으로 두른다.
+## 이렇게 하면 관이 완만하게 기울어져도 벽이 끊기지 않는다(거리 고리만 쓰면 얕은 구간에 틈이 생긴다).
+func _carve_tube(pts: Array, inner: float, wall_mat: int) -> void:
+	var inside := {}
+	for y in range(CA_H):
+		for x in range(CA_W):
+			if _dist_to_polyline(float(x), float(y), pts) <= inner:
+				inside[y * CA_W + x] = true
+	for i in inside.keys():
+		grid.set_cell(int(i) % CA_W, int(i) / CA_W, Materials.EMPTY)
+	for i in inside.keys():
+		var x: int = int(i) % CA_W
+		var y: int = int(i) / CA_W
+		for dy in range(-1, 2):
+			for dx in range(-1, 2):
+				var nx := x + dx
+				var ny := y + dy
+				if nx < 0 or nx >= CA_W or ny < 0 or ny >= CA_H:
+					continue
+				var j := ny * CA_W + nx
+				if inside.has(j):
+					continue
+				if grid.get_cell(nx, ny) != Materials.EMPTY:
+					continue
+				grid.set_cell(nx, ny, wall_mat)
+
+
+## 관 둘레에 냉각재(얼음) 재킷을 두른다. 이미 물질이 있는 칸은 건드리지 않는다.
+func _jacket_ring(pts: Array, inner: float, outer: float, mat: int, x0: int, x1: int, y0: int, y1: int) -> void:
+	for y in range(maxi(0, y0), mini(CA_H - 1, y1) + 1):
+		for x in range(maxi(0, x0), mini(CA_W - 1, x1) + 1):
+			if grid.get_cell(x, y) != Materials.EMPTY:
+				continue
+			var d := _dist_to_polyline(float(x), float(y), pts)
+			if d > inner and d <= outer:
+				grid.set_cell(x, y, mat)
+
+
+## 증류 실험: 구리 냄비에서 끓어오른 증기가 유리 상승관 → 위쪽 관 → 아래로 기울어진
+## 냉각관(얼음 재킷)을 타고 반대편 비커로 흘러가 물방울로 응결되는지 본다.
+## 냄비 → 상승관 → 옆 관 → 기울어진 냉각관 → 비커 순서로 화면을 가로질러 놓는다.
+func _preset_distillation() -> void:
+	_select_medium(Medium.Level.NORMAL, false)
+	rigid.set_floor_material(RigidWorld.STONE)
+	# 1) 구리 냄비(벽·바닥·뚜껑) + 물 + 아래 히터
+	for y in range(92, 108):
+		grid.set_cell(22, y, Materials.COPPER)
+		grid.set_cell(23, y, Materials.COPPER)
+		grid.set_cell(53, y, Materials.COPPER)
+		grid.set_cell(54, y, Materials.COPPER)
+	for y in range(108, 110):
+		for x in range(22, 55):
+			grid.set_cell(x, y, Materials.COPPER)
+	for x in range(22, 55):
+		grid.set_cell(x, 91, Materials.COPPER)  # 뚜껑 — 관 입구만 뚫린다
+	for y in range(98, 108):
+		for x in range(24, 53):
+			grid.set_cell(x, y, Materials.WATER)
+	for y in range(110, 112):
+		for x in range(26, 51):
+			grid.set_cell(x, y, Materials.HEATER)
+	# 2) 받는 비커(유리) — 오른쪽, 입구는 위로 열려 있다
+	for y in range(102, 113):
+		grid.set_cell(98, y, Materials.GLASS)
+		grid.set_cell(99, y, Materials.GLASS)
+		grid.set_cell(125, y, Materials.GLASS)
+		grid.set_cell(126, y, Materials.GLASS)
+	for y in range(113, 115):
+		for x in range(98, 127):
+			grid.set_cell(x, y, Materials.GLASS)
+	# 3) 유리관: 뚜껑 위 → 위로 → 옆으로 → 아래로 기울어진 냉각관 → 비커 위
+	var tube := [
+		Vector2(38.0, 90.0),
+		Vector2(38.0, 72.0),
+		Vector2(52.0, 72.0),
+		Vector2(104.0, 95.0),
+		Vector2(106.0, 96.5),
+	]
+	_carve_tube(tube, 1.6, Materials.GLASS)
+	# 4) 냉각관 아래쪽 절반에 얼음 재킷
+	_jacket_ring(tube, 2.8, 4.8, Materials.ICE, 84, 110, 82, 99)
+	# 5) 관 양 끝을 연다 — 냄비 뚜껑 쪽 입구, 비커 위 출구
+	grid.paint_circle(Vector2(38.0, 91.8), Materials.EMPTY, 1.7)
+	grid.paint_circle(Vector2(106.0, 97.6), Materials.EMPTY, 3.0)
+	_show_notice("구리 냄비의 증기가 유리관을 타고 올라가 기울어진 냉각관에서 식어 물방울이 되어 오른쪽 비커로 떨어집니다. 관을 따라 증기가 흐르는지 보세요.")
 
 
 func _on_fit_view_pressed() -> void:

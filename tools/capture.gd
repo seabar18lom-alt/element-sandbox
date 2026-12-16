@@ -28,6 +28,15 @@ func PathsName(p: String) -> String:
 	return ProjectSettings.globalize_path(p)
 
 
+## 캔버스를 지정 배율로 확대하고 world_pos를 화면 가운데에 둔다(두 손가락 확대와 같은 효과).
+func _zoom_to(main_ref: Node, factor: float, center: Vector2) -> void:
+	var cv = main_ref._canvas
+	cv.zoom = clampf(factor, 0.75, 5.0)
+	var sc: float = cv.fit_scale * cv.zoom
+	cv.pan = cv.size * 0.5 - center * sc - cv.fit_offset
+	cv._clamp_pan()
+
+
 func _wait(seconds: float) -> void:
 	var t0 := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - t0 < int(seconds * 1000.0):
@@ -63,17 +72,20 @@ func _run() -> void:
 
 	# 2. 구리 냄비 끓이기
 	main._on_preset_selected(1)
+	main._preset_option.selected = 1
 	for i in range(260):
 		main._simulate_tick()
 	await _shot("02_copper_pot_boiling")
 
 	# 3. 재질 부력 비교
 	main._on_preset_selected(2)
+	main._preset_option.selected = 2
 	await _wait(3.0)
 	await _shot("03_buoyancy")
 
 	# 4. 강체 재질 + 계기판
 	main._on_preset_selected(2)
+	main._preset_option.selected = 2
 	await _wait(2.0)
 	main._on_tab_pressed("rigid")
 	main._select_tool("pick")
@@ -86,12 +98,14 @@ func _run() -> void:
 
 	# 5. 진공에서 불이 꺼짐
 	main._on_preset_selected(3)
+	main._preset_option.selected = 3
 	for i in range(12):
 		main._simulate_tick()
 	await _shot("05_vacuum_fire")
 
 	# 6. 금속 탭 + 열전도 (히터 위 구리 막대)
 	main._on_preset_selected(0)
+	main._preset_option.selected = 0
 	main._select_medium(2, false)
 	main.grid.clear()
 	main.rigid.clear_all()
@@ -108,11 +122,32 @@ func _run() -> void:
 		main._simulate_tick()
 	await _shot("06_heat_conduction")
 
-	# 7. 세로 화면
+	# 7. 증류 실험: 기울어진 유리관 냉각관을 타고 증기가 흐르는 장면
+	main._on_preset_selected(4)
+	main._preset_option.selected = 4
+	main._canvas.reset_view()
+	for i in range(430):
+		main._simulate_tick()
+	_zoom_to(main, 1.6, Vector2(74.0, 98.0))
+	await _wait(0.3)
+	await _shot("08_distillation_flow")
+
+	# 8. 증류 실험: 비커에 물이 모인 장면 + 냉각관 확대
+	for i in range(380):
+		main._simulate_tick()
+	await _wait(0.2)
+	await _shot("09_distillation_beaker")
+	_zoom_to(main, 2.2, Vector2(92.0, 90.0))
+	await _wait(0.3)
+	await _shot("10_distillation_closeup")
+	main._canvas.reset_view()
+
+	# 9. 세로 화면
 	root.size = Vector2i(720, 1280)
 	main.size = Vector2(720, 1280)
 	main._apply_layout()
 	main._on_preset_selected(1)
+	main._preset_option.selected = 1
 	for i in range(200):
 		main._simulate_tick()
 	await _wait(0.5)

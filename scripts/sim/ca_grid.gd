@@ -48,6 +48,19 @@ const ACID := 17
 const HEATER := 18
 
 const AMBIENT := 20.0
+
+## 증기가 물로 응결하는 온도(°C). 이 아래로 떨어지면 확률적으로 응결한다.
+const STEAM_CONDENSE_TEMP := 85.0
+## 응결 확률: 기준 온도에서 틱당 6/255, 25°C 더 차가워지면 200/255.
+const STEAM_CONDENSE_MIN := 6
+const STEAM_CONDENSE_MAX := 200
+## 증기 수명(틱). 온도 기반 응결이 주된 규칙이고, 이 수명은 안전장치다.
+## life는 1바이트라 255를 넘지 않게 잡는다(넘으면 값이 잘려 오히려 짧아진다).
+const STEAM_LIFE_MIN := 200
+const STEAM_LIFE_SPAN := 55
+## 위가 막혔을 때 관을 따라 내려가는 확률(3분의 2).
+const STEAM_DOWN_CHANCE := 3
+
 ## 열 계산은 2틱마다(≈15 Hz). 모바일 예산 확보용.
 const THERMAL_EVERY := 2
 const THERMAL_STEP := 0.85
@@ -66,6 +79,8 @@ var chunk_next: PackedByteArray
 var heat_active: PackedByteArray
 var heat_next: PackedByteArray
 var solid: PackedByteArray
+## 증기의 진행 방향(0=아직 없음, 1=오른쪽, 2=왼쪽). 관을 따라 한 방향으로 흐르게 한다.
+var steam_dir: PackedByteArray
 var chunk_nbrs: Array = []
 
 var tick_count: int = 0
@@ -139,6 +154,8 @@ func _init() -> void:
 	heat_next.resize(CHUNK_COUNT)
 	solid = PackedByteArray()
 	solid.resize(N)
+	steam_dir = PackedByteArray()
+	steam_dir.resize(N)
 	col_surface = PackedInt32Array()
 	col_surface.resize(WIDTH)
 	col_surface.fill(999)
@@ -238,7 +255,11 @@ func set_cell(x: int, y: int, material: int, life_value: int = 0) -> void:
 	if x < 0 or x >= WIDTH or y < 0 or y >= HEIGHT:
 		return
 	var i := y * WIDTH + x
-	_change(i, material, life_value)
+	var lv := life_value
+	# 불·연기·증기는 수명이 있어야 제대로 동작한다(0이면 바로 꺼지거나 응결한다).
+	if lv <= 0 and (material == FIRE or material == SMOKE or material == STEAM):
+		lv = _initial_life(material)
+	_change(i, material, lv)
 	temp[i] = _init_temp[material]
 	if _source[material] > 0.0 or absf(_init_temp[material] - AMBIENT) > 0.5:
 		_mark_heat(i)
@@ -256,6 +277,7 @@ func clear() -> void:
 	temp.fill(AMBIENT)
 	moved.fill(0)
 	solid.fill(0)
+	steam_dir.fill(0)
 	_solid_marked.clear()
 	chunk_active.fill(0)
 	chunk_next.fill(0)
@@ -372,8 +394,17 @@ func _initial_life(material: int) -> int:
 	if material == SMOKE:
 		return 110 + (_rng.randi() % 130)
 	if material == STEAM:
-		return 150 + (_rng.randi() % 160)
+		return STEAM_LIFE_MIN + (_rng.randi() % STEAM_LIFE_SPAN)
 	return 0
+
+
+## 뜨거운 증기를 만든다. 물·액체에서 올라온 증기는 생성 온도(110°C) 이상으로 시작해
+## 관을 타고 이동하는 동안 식어야 응결한다.
+func _make_steam(i: int) -> void:
+	_change(i, STEAM, _initial_life(STEAM))
+	if temp[i] < _init_temp[STEAM]:
+		temp[i] = _init_temp[STEAM]
+		_mark_heat(i)
 
 
 ## 바람 브러시: 원 안의 연기·재·불·증기를 드래그 방향으로 밀고 전역 바람을 세운다.
@@ -568,30 +599,30 @@ func _update_liquid(i: int, x: int, y: int, m: int) -> void:
 		if fire_count > 0:
 			if x > 0 and cs[i - 1] == FIRE:
 				_change(i - 1, SMOKE, 60)
-				_change(i, STEAM, 160)
+				_make_steam(i)
 				return
 			if x < WIDTH - 1 and cs[i + 1] == FIRE:
 				_change(i + 1, SMOKE, 60)
-				_change(i, STEAM, 160)
+				_make_steam(i)
 				return
 			if y > 0 and cs[i - WIDTH] == FIRE:
 				_change(i - WIDTH, SMOKE, 60)
-				_change(i, STEAM, 160)
+				_make_steam(i)
 				return
 			if y < HEIGHT - 1 and cs[i + WIDTH] == FIRE:
 				_change(i + WIDTH, SMOKE, 60)
-				_change(i, STEAM, 160)
+				_make_steam(i)
 				return
 		# 용암과 만나면 돌 + 증기
 		if _lava_neighbor(i, x, y) >= 0:
 			var lj := _lava_neighbor(i, x, y)
 			_change(lj, STONE)
-			_change(i, STEAM, 160)
+			_make_steam(i)
 			return
 	elif m == LAVA:
 		if _water_neighbor(i, x, y) >= 0:
 			var wj := _water_neighbor(i, x, y)
-			_change(wj, STEAM, 160)
+			_make_steam(wj)
 			_change(i, STONE)
 			return
 	elif m == ACID:
@@ -738,7 +769,7 @@ func _update_fire(i: int, x: int, y: int) -> void:
 	# 물이 옆에 닿으면 꺼진다 (물 쪽 패스가 놓친 경우의 안전장치)
 	if (x > 0 and cs[i - 1] == WATER) or (x < WIDTH - 1 and cs[i + 1] == WATER) \
 			or (y > 0 and cs[i - WIDTH] == WATER) or (y < HEIGHT - 1 and cs[i + WIDTH] == WATER):
-		_change(i, STEAM, 160)
+		_make_steam(i)
 		return
 	# 주변 가연물에 옮겨붙기
 	if x > 0:
@@ -824,7 +855,7 @@ func explode(cx: int, cy: int, radius: int) -> void:
 			elif nm == STONE or nm == COPPER or nm == IRON or nm == ALUMINUM or nm == GLASS:
 				pass
 			elif _kind[nm] == M.KIND_LIQUID:
-				_change(j, STEAM, 220)
+				_make_steam(j)
 			else:
 				_change(j, EMPTY)
 	_change(idx(cx, cy), FIRE, 40)
@@ -862,40 +893,130 @@ func _update_smoke(i: int, x: int, y: int) -> void:
 				return
 
 
+## 증기 이동 (alpha.3 개선)
+##  1) 온도로 응결을 판단한다 — 관을 타고 이동하는 동안에는 뜨겁게 유지되고,
+##     차가운 유리·얼음·공기에 열을 뺏겨 85°C 아래로 떨어지면 물이 된다.
+##  2) 위 → 대각선 위 → 옆(관을 따라) → 대각선 아래 순서로 빈 칸을 찾는다.
+##     위가 막혀도 옆으로 퍼지고, 천장이 있는 기울어진 관에서는 진행 방향을 유지한 채
+##     관을 따라 내려간다(리비히 냉각관).
 func _update_steam(i: int, x: int, y: int) -> void:
 	var cs := cells
 	chunk_next[int(cell_chunk[i])] = 1
+
+	# 1) 온도 기반 응결: 85°C 아래로 떨어지면 확률적으로 물이 된다.
+	var t := temp[i]
+	if t < STEAM_CONDENSE_TEMP:
+		var cold := clampf((STEAM_CONDENSE_TEMP - t) / 25.0, 0.0, 1.0)
+		var chance := int(float(STEAM_CONDENSE_MIN) + float(STEAM_CONDENSE_MAX - STEAM_CONDENSE_MIN) * cold)
+		if (_rng.randi() & 255) < chance:
+			_change(i, WATER)
+			return
+
+	# 2) 온도가 계속 높아 응결하지 못한 증기를 위한 안전 수명
 	var lf := int(life[i]) - 1
 	if lf <= 0:
 		_change(i, WATER)
 		return
 	life[i] = lf
-	# 위로 상승 (물·기름 속에서도 떠오른다)
+
+	if _wind_drift(i, x, y, 0.8):
+		return
+
+	var dir := _steam_dir_of(i)
+	var ndir := -dir
+	var up := i - WIDTH
 	if y > 0:
-		var up := i - WIDTH
-		if solid[up] != 0:
-			pass
-		else:
+		# 3) 바로 위 (물·기름·산성액 속에서도 떠오른다).
+		#    네 번에 한 번은 대각선으로 비껴 올라가 김 기둥이 곧게 뻗지 않게 한다.
+		if (_rng.randi() & 3) == 0:
+			var xd := x + dir
+			if xd >= 0 and xd < WIDTH:
+				var jdr := up + dir
+				if solid[jdr] == 0 and cs[jdr] == EMPTY:
+					_steam_move(i, jdr, dir)
+					return
+		if solid[up] == 0:
 			var um := cs[up]
 			if um == EMPTY:
-				_move(i, up)
+				_steam_move(i, up, dir)
 				return
-			if um == WATER or um == OIL or um == ACID:
-				_swap(i, up)
+			if um == WATER or um == OIL or um == ACID or um == SMOKE:
+				_steam_swap(i, up, dir)
 				return
-			if um == SMOKE:
-				_swap(i, up)
-				return
-	if _wind_drift(i, x, y, 1.0):
-		return
-	var r := _rng.randi() % 100
-	if r < 40 and y > 0:
-		var nx := x + (1 if ((_rng.randi() & 1) == 0) else -1)
+		# 4) 대각선 위 — 진행 방향을 먼저 본다
+		var nx := x + dir
 		if nx >= 0 and nx < WIDTH:
-			var j := i - WIDTH + (nx - x)
-			if cs[j] == EMPTY and solid[j] == 0:
-				_move(i, j)
+			var jd := up + dir
+			if solid[jd] == 0 and cs[jd] == EMPTY:
+				_steam_move(i, jd, dir)
 				return
+		nx = x + ndir
+		if nx >= 0 and nx < WIDTH:
+			var jd2 := up + ndir
+			if solid[jd2] == 0 and cs[jd2] == EMPTY:
+				_steam_move(i, jd2, ndir)
+				return
+	# 5) 위가 막혔다 → 옆으로 퍼진다. 관 안에서는 이 이동이 진행 방향으로 이어진다.
+	var sx := x + dir
+	if sx >= 0 and sx < WIDTH:
+		var js := i + dir
+		if solid[js] == 0:
+			var sm := cs[js]
+			if sm == EMPTY:
+				_steam_move(i, js, dir)
+				return
+			if sm == SMOKE:
+				_steam_swap(i, js, dir)
+				return
+	var sx2 := x + ndir
+	if sx2 >= 0 and sx2 < WIDTH:
+		var js2 := i + ndir
+		if solid[js2] == 0:
+			var sm2 := cs[js2]
+			if sm2 == EMPTY:
+				_steam_move(i, js2, ndir)
+				return
+			if sm2 == SMOKE:
+				_steam_swap(i, js2, ndir)
+				return
+	# 6) 천장에 막힌 채 아래-옆이 비어 있으면 기체 확산·압력으로 관을 따라 내려간다.
+	if y < HEIGHT - 1 and (_rng.randi() % STEAM_DOWN_CHANCE) != 0:
+		if sx >= 0 and sx < WIDTH:
+			var jb := i + WIDTH + dir
+			if solid[jb] == 0:
+				var bm := cs[jb]
+				if bm == EMPTY or bm == SMOKE:
+					_steam_move(i, jb, dir)
+					return
+		if sx2 >= 0 and sx2 < WIDTH:
+			var jb2 := i + WIDTH + ndir
+			if solid[jb2] == 0:
+				var bm2 := cs[jb2]
+				if bm2 == EMPTY or bm2 == SMOKE:
+					_steam_move(i, jb2, ndir)
+					return
+
+
+## 증기의 진행 방향(+1 오른쪽, -1 왼쪽). 처음에는 무작위로 정하고 이후 유지된다.
+func _steam_dir_of(i: int) -> int:
+	var d := int(steam_dir[i])
+	if d == 0:
+		d = 1 if (_rng.randi() & 1) == 0 else 2
+		steam_dir[i] = d
+	return 1 if d == 1 else -1
+
+
+func _steam_move(i: int, j: int, dir: int) -> void:
+	steam_dir[j] = 1 if dir > 0 else 2
+	steam_dir[i] = 0
+	_move(i, j)
+
+
+func _steam_swap(i: int, j: int, dir: int) -> void:
+	var other := int(steam_dir[j])
+	steam_dir[j] = 1 if dir > 0 else 2
+	steam_dir[i] = other
+	_swap(i, j)
 
 
 func _wind_drift(i: int, x: int, y: int, prob: float) -> bool:
@@ -1022,14 +1143,16 @@ func _thermal_tick() -> void:
 				# 상변화·연소 반응
 				if m == WATER:
 					if nt >= 100.0 and (_rng.randi() & 255) < 4:
-						_change(i, STEAM, 150 + (_rng.randi() % 160))
+						_make_steam(i)
 						continue
 				elif m == ICE:
 					if nt >= 60.0:
 						_change(i, WATER)
 						continue
 				elif m == STEAM:
-					if nt < 70.0 and (_rng.randi() & 31) < 6:
+					# 응결은 _update_steam이 온도(STEAM_CONDENSE_TEMP)로 판단한다.
+					# 여기서는 아주 차가워진 증기만 확실히 물로 돌린다(안전장치).
+					if nt < 40.0:
 						_change(i, WATER)
 						continue
 				elif m == LAVA:

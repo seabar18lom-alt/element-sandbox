@@ -34,7 +34,7 @@ func _initialize() -> void:
 
 
 func _run() -> void:
-	print("=== Sandbox Lab alpha.2 headless tests ===")
+	print("=== Sandbox Lab alpha.3 headless tests ===")
 	_test_materials()
 	_test_palette()
 	_test_grid_basics()
@@ -53,7 +53,9 @@ func _run() -> void:
 	await _test_buoyancy()
 	await _test_body_reactions()
 	await _test_main_ui()
+	_test_steam_physics()
 	await _test_presets()
+	await _test_distillation_screen()
 	await _test_layout()
 	print("=== RESULT: %d passed, %d failed ===" % [passed, failed])
 	if failed > 0:
@@ -328,8 +330,10 @@ func _test_phase_changes() -> void:
 	var rose := false
 	for i in range(20):
 		g2.tick()
-		if g2.cells[g2.idx(80, 100)] == Materials.STEAM:
-			rose = true
+		# 대각선으로 비껴 오를 수 있으므로 증기 칸을 찾아 높이만 본다
+		for j in range(CAGrid.N):
+			if g2.cells[j] == Materials.STEAM and j / CAGrid.WIDTH < 100:
+				rose = true
 	check(rose, "증기가 위로 상승")
 	for i in range(400):
 		g2.tick()
@@ -346,6 +350,15 @@ func _test_phase_changes() -> void:
 	for i in range(40):
 		g3.tick()
 	check(_count(g3, Materials.WATER) >= 1 and _count(g3, Materials.ICE) == 0, "뜨거운 열원에 닿은 얼음이 물이 됨")
+
+
+func _count_region(g, m: int, x0: int, x1: int, y0: int, y1: int) -> int:
+	var n := 0
+	for y in range(y0, y1 + 1):
+		for x in range(x0, x1 + 1):
+			if g.get_cell(x, y) == m:
+				n += 1
+	return n
 
 
 func _count(g, m: int) -> int:
@@ -940,4 +953,141 @@ func _test_layout() -> void:
 	await process_frame
 	check(main._palette_panel.get_parent() == main._side_slot, "다시 가로로 돌아옴")
 	main.queue_free()
+	await process_frame
+
+
+# ---------------------------------------------------------------- 21 증기 물리 (alpha.3)
+
+func _test_steam_physics() -> void:
+	print("[21] steam physics (alpha.3)")
+	# 1) 온도는 셀과 함께 이동한다
+	var g := CAGrid.new()
+	g.reset_rng(101)
+	g.set_cell(80, 60, Materials.STEAM)
+	g.set_temp(80, 60, 110.0)
+	g.tick()
+	var top := -1
+	var top_x := 80
+	for j in range(CAGrid.N):
+		if g.cells[j] == Materials.STEAM:
+			top = j / CAGrid.WIDTH
+			top_x = j % CAGrid.WIDTH
+	check(_count(g, Materials.STEAM) == 1 and top >= 0 and top < 60, "증기가 위로 이동", "y=%d" % top)
+	check(g.get_temp(top_x, top) > 105.0, "이동한 칸이 증기의 열도 함께 옮긴다", "%.0f°C" % g.get_temp(top_x, top))
+
+	# 2) 85°C 아래로 식은 증기는 물이 된다(고정 타이머가 아니라 온도 기준)
+	var g2 := CAGrid.new()
+	g2.reset_rng(202)
+	g2.set_cell(80, 60, Materials.STEAM)
+	g2.set_temp(80, 60, 60.0)
+	for i in range(12):
+		g2.tick()
+	check(_count(g2, Materials.WATER) == 1 and _count(g2, Materials.STEAM) == 0,
+		"85°C 아래 증기는 물로 응결", "water=%d steam=%d" % [_count(g2, Materials.WATER), _count(g2, Materials.STEAM)])
+
+	# 3) 뜨거운 증기는 바로 응결하지 않는다
+	var g3 := CAGrid.new()
+	g3.reset_rng(303)
+	g3.set_cell(80, 60, Materials.STEAM)
+	g3.set_temp(80, 60, 110.0)
+	for i in range(20):
+		g3.tick()
+	check(_count(g3, Materials.STEAM) == 1, "뜨거운 증기는 관을 타는 동안 그대로")
+
+	# 4) 관을 따라 한 방향으로 흐른다(무작위 확산이면 30틱에 5칸 남짓)
+	var g4 := CAGrid.new()
+	g4.reset_rng(404)
+	for x in range(0, CAGrid.WIDTH):
+		g4.set_cell(x, 49, Materials.GLASS)
+		g4.set_cell(x, 51, Materials.GLASS)
+	g4.set_cell(80, 50, Materials.STEAM)
+	g4.set_temp(80, 50, 110.0)
+	for i in range(30):
+		g4.tick()
+	var sx := -1
+	for x in range(0, CAGrid.WIDTH):
+		if g4.get_cell(x, 50) == Materials.STEAM:
+			sx = x
+	check(sx >= 0 and absi(sx - 80) >= 15, "수평 유리관에서 증기가 한 방향으로 흐른다", "x=%d" % sx)
+
+	# 5) 진공에서는 공기에 열을 뺏기지 않아 증기가 오래 유지된다
+	var g5 := CAGrid.new()
+	g5.set_vacuum(true)
+	g5.set_cell(80, 60, Materials.STEAM)
+	g5.set_temp(80, 60, 110.0)
+	for i in range(40):
+		g5.tick()
+	check(_count(g5, Materials.STEAM) == 1, "진공에서는 증기가 응결하지 않고 유지", "steam=%d" % _count(g5, Materials.STEAM))
+
+	# 6) 밀폐된 유리 상자: 증기가 밖으로 새지 않고 안에서 물이 된다
+	var g6 := CAGrid.new()
+	g6.reset_rng(606)
+	for x in range(50, 71):
+		g6.set_cell(x, 60, Materials.GLASS)
+		g6.set_cell(x, 80, Materials.GLASS)
+	for y in range(60, 81):
+		g6.set_cell(50, y, Materials.GLASS)
+		g6.set_cell(70, y, Materials.GLASS)
+	g6.set_cell(60, 76, Materials.STEAM)
+	g6.set_temp(60, 76, 110.0)
+	for i in range(300):
+		g6.tick()
+	var inside := _count_region(g6, Materials.STEAM, 51, 69, 61, 79) + _count_region(g6, Materials.WATER, 51, 69, 61, 79)
+	var outside := _count(g6, Materials.STEAM) + _count(g6, Materials.WATER) - inside
+	check(outside == 0, "밀폐 상자 밖으로 증기·물이 새지 않음", "outside=%d" % outside)
+	check(inside == 1 and _count_region(g6, Materials.WATER, 51, 69, 61, 79) == 1,
+		"밀폐 상자 안에서 식은 증기가 물이 된다", "inside=%d" % inside)
+
+	# 7) 얼음에 둘러싸인 증기는 빨리 응결한다
+	var g7 := CAGrid.new()
+	g7.reset_rng(707)
+	for y in range(48, 57):
+		for x in range(55, 66):
+			g7.set_cell(x, y, Materials.ICE)
+	g7.set_cell(60, 52, Materials.STEAM)
+	g7.set_temp(60, 52, 110.0)
+	var condense_tick := -1
+	for i in range(200):
+		g7.tick()
+		if _count(g7, Materials.WATER) >= 1:
+			condense_tick = i + 1
+			break
+	check(condense_tick > 0, "얼음에 둘러싸인 증기가 물로 응결", "tick=%d" % condense_tick)
+
+
+# ---------------------------------------------------------------- 22 증류 통합 (alpha.3)
+
+func _test_distillation_screen() -> void:
+	print("[22] distillation preset (alpha.3)")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	await process_frame
+	main._on_preset_selected(4)
+	await process_frame
+	var g = main.grid
+	var water0 := _count(g, Materials.WATER)
+	check(water0 > 250, "증류 프리셋: 냄비에 물이 채워짐", "water=%d" % water0)
+	check(_count(g, Materials.HEATER) > 30, "증류 프리셋: 냄비 아래 히터")
+	check(_count(g, Materials.ICE) > 40, "증류 프리셋: 냉각관에 얼음 재킷")
+	check(_count(g, Materials.GLASS) > 150, "증류 프리셋: 유리관·비커")
+
+	var riser_steam := 0
+	var condenser_steam := 0
+	var beaker_water := 0
+	for i in range(900):
+		main._simulate_tick()
+		if i % 10 == 0:
+			riser_steam = maxi(riser_steam, _count_region(g, Materials.STEAM, 37, 39, 74, 90))
+			condenser_steam = maxi(condenser_steam, _count_region(g, Materials.STEAM, 56, 100, 74, 97))
+			beaker_water = maxi(beaker_water, _count_region(g, Materials.WATER, 100, 124, 101, 112))
+	check(riser_steam > 0, "냄비에서 끓어오른 증기가 상승관을 타고 올라감", "riser steam=%d" % riser_steam)
+	check(condenser_steam > 0, "증기가 기울어진 냉각관까지 흘러감", "condenser steam=%d" % condenser_steam)
+	check(beaker_water >= 40, "증기가 응결해 반대쪽 비커에 물이 모임", "beaker water=%d" % beaker_water)
+	check(_count_region(g, Materials.WATER, 24, 52, 98, 107) < water0, "냄비의 물이 줄어듦")
+	# 관 밖으로 새지 않았는지: 비커 밖 바닥에 고인 물이 거의 없다
+	var spilled := _count_region(g, Materials.WATER, 0, 159, 113, 114)
+	check(spilled <= 12, "관 밖으로 새서 바닥에 고인 물이 거의 없음", "spilled=%d" % spilled)
+	main.queue_free()
+	await process_frame
 	await process_frame
