@@ -1,0 +1,21 @@
+# Godot 4 캐시·가져온 파일
+.godot/
+*.translation
+
+# 빌드 산출물
+build/
+dist/
+*.apk
+*.aab
+*.pck
+
+# 로컬 서명/비밀 (알파 테스트 키 signing/sandboxlab-alpha.keystore 는 공개 테스트용이라 저장소에 포함)
+*.jks
+!signing/sandboxlab-alpha.keystore
+*.keystore
+!signing/sandboxlab-alpha.keystore
+
+# OS / 편집기
+.DS_Store
+Thumbs.db
+*.swp

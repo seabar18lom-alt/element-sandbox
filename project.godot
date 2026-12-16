@@ -1,0 +1,46 @@
+; Engine configuration file.
+; Sandbox Lab (element-sandbox) — 2D 물리 샌드박스 실험실
+
+config_version=5
+
+[application]
+
+config/name="Sandbox Lab"
+config/description="2D 물리 샌드박스 실험실 — 원소 입자, 강체, 에너지 계기판"
+config/version="0.1.0-alpha.1"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+config/icon="res://icon.svg"
+boot_splash/show_image=false
+boot_splash/bg_color=Color(0.055, 0.063, 0.086, 1)
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/size/window_width_override=1280
+window/size/window_height_override=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+window/handheld/orientation=4
+
+[input_devices]
+
+pointing/emulate_touch_from_mouse=false
+pointing/emulate_mouse_from_touch=true
+
+[physics]
+
+common/physics_ticks_per_second=60
+2d/default_gravity=980.0
+2d/default_gravity_vector=Vector2(0, 1)
+2d/default_linear_damp=0.0
+2d/default_angular_damp=0.0
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+textures/canvas_textures/default_texture_filter=0
+textures/vram_compression/import_etc2_astc=true
+environment/defaults/default_clear_color=Color(0.055, 0.063, 0.086, 1)

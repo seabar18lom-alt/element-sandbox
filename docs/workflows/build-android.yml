@@ -1,0 +1,272 @@
+name: Build Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '릴리스 태그 (예: v0.1.0-alpha.2). 비우면 v0.1.0-dev.<실행번호>'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: element-sandbox-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GODOT_VERSION: '4.7.2'
+  GODOT_TEMPLATE_DIR: '4.7.2.stable'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure Android SDK
+        run: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            SDK="$HOME/.android-sdk"
+          fi
+          export ANDROID_SDK_ROOT="$SDK"
+          export ANDROID_HOME="$SDK"
+          if [ ! -d "$SDK/build-tools" ] || [ -z "$(ls -A "$SDK/build-tools" 2>/dev/null)" ] || [ ! -x "$SDK/platform-tools/adb" ]; then
+            echo "Installing Android SDK packages into $SDK ..."
+            if command -v sdkmanager >/dev/null 2>&1; then
+              yes | sdkmanager --licenses >/dev/null 2>&1 || true
+              yes | sdkmanager --sdk_root="$SDK" "platform-tools" "build-tools;35.0.1" "platforms;android-35" >/dev/null
+            else
+              echo "sdkmanager not found and Android SDK is incomplete"
+              exit 1
+            fi
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "Using Android SDK: $SDK"
+          ls "$SDK/build-tools"
+
+      - name: Cache Godot editor and Android export templates
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/godot-bin/godot
+            ~/.local/share/godot/export_templates/4.7.2.stable/android_release.apk
+            ~/.local/share/godot/export_templates/4.7.2.stable/android_debug.apk
+            ~/.local/share/godot/export_templates/4.7.2.stable/version.txt
+          key: godot-Linux-4.7.2-android-templates-v1
+
+      - name: Download Godot editor (4.7.2)
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p "$HOME/godot-bin"
+          curl -sSL -o /tmp/godot.zip \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -o -q /tmp/godot.zip -d /tmp/godot-editor
+          mv /tmp/godot-editor/Godot_v${GODOT_VERSION}-stable_linux.x86_64 "$HOME/godot-bin/godot"
+          chmod +x "$HOME/godot-bin/godot"
+          rm -rf /tmp/godot.zip /tmp/godot-editor
+
+      - name: Download Android export templates (4.7.2)
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          mkdir -p "$TEMPLATE_DIR"
+          curl -sSL -o /tmp/templates.tpz \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -o -q /tmp/templates.tpz \
+            "templates/android_release.apk" "templates/android_debug.apk" "templates/version.txt" -d /tmp/templates-unzip
+          mv /tmp/templates-unzip/templates/* "$TEMPLATE_DIR/"
+          rm -rf /tmp/templates.tpz /tmp/templates-unzip
+          cat "$TEMPLATE_DIR/version.txt"
+
+      - name: Verify Godot installation
+        run: |
+          set -e
+          chmod +x "$HOME/godot-bin/godot"
+          "$HOME/godot-bin/godot" --version
+          ls -la "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          echo "GODOT_BIN=$HOME/godot-bin/godot" >> "$GITHUB_ENV"
+
+      - name: Configure Godot editor settings for Android
+        run: |
+          set -e
+          JAVA_SDK="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.7.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_SDK_ROOT}"
+          export/android/java_sdk_path = "${JAVA_SDK}"
+          export/android/debug_keystore = "${RUNNER_TEMP}/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          keytool -genkeypair -keystore "$RUNNER_TEMP/debug.keystore" \
+            -alias androiddebugkey -storepass android -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+          echo "Android SDK: $ANDROID_SDK_ROOT"
+          echo "Java SDK: $JAVA_SDK"
+
+      - name: Import project assets
+        run: |
+          set -e
+          "$GODOT_BIN" --headless --path . --import > /tmp/import.log 2>&1 || { tail -60 /tmp/import.log; exit 1; }
+          tail -5 /tmp/import.log
+
+      - name: Run headless tests
+        run: |
+          set -o pipefail
+          "$GODOT_BIN" --headless --path . -s res://tests/test_runner.gd 2>&1 | tee /tmp/test.log
+          grep -q "RESULT: .* 0 failed" /tmp/test.log
+
+      - name: Resolve version and tag
+        run: |
+          set -e
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v0.1.0-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          VERSION_NAME="${TAG#v}"
+          VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
+          {
+            echo "TAG=$TAG"
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "VERSION_CODE=$VERSION_CODE"
+          } >> "$GITHUB_ENV"
+          echo "TAG=$TAG VERSION_NAME=$VERSION_NAME VERSION_CODE=$VERSION_CODE"
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_ALIAS_SECRET: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEYSTORE_PASSWORD_SECRET: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -e
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$KEYSTORE_ALIAS_SECRET" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$KEYSTORE_PASSWORD_SECRET" >> "$GITHUB_ENV"
+            echo "Using release keystore from repository secrets"
+          else
+            cp signing/sandboxlab-alpha.keystore "$RUNNER_TEMP/release.keystore"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=sandboxlab-alpha" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=sandboxlab-alpha" >> "$GITHUB_ENV"
+            echo "Using public ALPHA TEST keystore (signing/sandboxlab-alpha.keystore) — see docs/SIGNING.md"
+          fi
+          chmod 600 "$RUNNER_TEMP/release.keystore"
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Set version in export preset
+        run: |
+          set -e
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          p = Path("export_presets.cfg")
+          s = p.read_text(encoding="utf-8")
+          s = re.sub(r'version/code=\d+', f'version/code={os.environ["VERSION_CODE"]}', s)
+          s = re.sub(r'version/name="[^"]*"', f'version/name="{os.environ["VERSION_NAME"]}"', s)
+          p.write_text(s, encoding="utf-8")
+          PY
+          grep -E "^version/" export_presets.cfg
+
+      - name: Export signed release APK
+        run: |
+          set -e
+          mkdir -p dist
+          "$GODOT_BIN" --headless --path . --export-release "Android" "dist/SandboxLab-${TAG}.apk" > /tmp/export.log 2>&1 || { tail -80 /tmp/export.log; exit 1; }
+          tail -12 /tmp/export.log
+          ls -la dist/
+
+      - name: Verify APK signature and metadata
+        run: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT}"
+          BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
+          echo "Using build-tools: $BT"
+          "$BT/apksigner" verify --verbose --print-certs "dist/SandboxLab-${TAG}.apk"
+          "$BT/aapt2" dump badging "dist/SandboxLab-${TAG}.apk" | grep -E "^package:|^application-label:|^sdkVersion|^targetSdkVersion" | head -5
+          cd dist
+          sha256sum "SandboxLab-${TAG}.apk" > "SandboxLab-${TAG}.apk.sha256"
+          cat "SandboxLab-${TAG}.apk.sha256"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SandboxLab-${{ env.TAG }}-apk
+          path: |
+            dist/SandboxLab-${{ env.TAG }}.apk
+            dist/SandboxLab-${{ env.TAG }}.apk.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          NOTES="/tmp/release-notes.md"
+          {
+            echo "# Sandbox Lab ${TAG}"
+            echo
+            echo "2D 물리 샌드박스 **1단계 뼈대 + 첫 실측 빌드** (Godot ${GODOT_VERSION}, Android arm64)."
+            echo
+            echo "## 이 버전에 들어간 것"
+            echo "- 원소 입자 8종(빈칸·모래·물·돌·나무·불·연기·재) + 바람·지우개 붓 + 배속(0.25×~2×)·일시정지·한 틱"
+            echo "- 강체 상자·공·바닥·집기 + 에너지 계기판(높이·속도·각속도·위치E·운동E·합계)"
+            echo "- 전역 매질 4단계(진공/옅은 공기/보통/짙은 공기) + 깃털 vs 쇠공 낙하 프리셋"
+            echo "- 성능 HUD(FPS / CA 틱 ms / 활성 입자 수 / 매질)"
+            echo
+            echo "## 설치·업데이트 (Obtainium)"
+            echo "- 저장소: https://github.com/${GITHUB_REPOSITORY}"
+            echo "- Obtainium에 위 저장소 주소를 추가하면 새 릴리스를 자동으로 받습니다."
+            echo "- 알파 기간에는 Obtainium 기본 설정(정식 릴리스만 받기)으로도 잡히도록 prerelease 표시 없이 올립니다."
+            echo
+            echo "## 자동 검증"
+            echo '```'
+            grep -E "RESULT|BENCH" /tmp/test.log || true
+            echo '```'
+            echo
+            echo "APK SHA-256: \`$(cut -d' ' -f1 dist/SandboxLab-${TAG}.apk.sha256)\`"
+            echo
+            echo "> 알파 테스트용 빌드입니다. 현재 서명 키는 저장소에 공개된 알파 테스트 키입니다 — 정식 키로 바꾸는 방법은 docs/SIGNING.md 참고."
+          } > "$NOTES"
+          cat "$NOTES"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/SandboxLab-${TAG}.apk" "dist/SandboxLab-${TAG}.apk.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --title "Sandbox Lab ${TAG}" --notes-file "$NOTES" --latest --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "dist/SandboxLab-${TAG}.apk" "dist/SandboxLab-${TAG}.apk.sha256" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Sandbox Lab ${TAG}" --notes-file "$NOTES" --latest
+          fi
+
+      - name: Remove temporary signing files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/debug.keystore"
