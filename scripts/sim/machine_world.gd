@@ -653,28 +653,32 @@ func _is_loose_particle(m: int) -> bool:
 
 ## 회전하는 기어 둘레에 놓인 느슨한 입자를 접선 방향으로 한 칸씩 옮긴다.
 ## 한 틱에 한 칸만 옮기고(같은 틱에 같은 입자를 다시 옮기지 않음), 이동 확률은 기어 둘레 속도에 비례한다.
+## 격자 칸 크기(160×120 → 1.0, 320×240 → 0.5)에 맞춰 월드 좌표를 칸으로 바꾼다.
 func _transport_particles_on_gears(dt: float) -> void:
 	if grid == null:
 		return
+	var gcs: float = grid.cell_size
+	var gw: int = grid.w
+	var gh: int = grid.h
 	for g in gears:
 		var w: float = float(g.omega)
 		if absf(w) < 0.05:
 			continue
-		var cx: float = float(g.pos.x)
-		var cy: float = float(g.pos.y)
+		var cx: float = float(g.pos.x) / gcs
+		var cy: float = float(g.pos.y) / gcs
 		var r: float = float(g.radius)
-		var move_prob: float = clampf(absf(w) * dt * r, 0.0, 1.0)
-		var r_in: float = r - 0.6
-		var r_out: float = r + 2.4
+		var move_prob: float = clampf(absf(w) * dt * r / gcs, 0.0, 1.0)
+		var r_in: float = (r - 0.6) / gcs
+		var r_out: float = (r + 2.4) / gcs
 		var ri := int(ceil(r_out))
 		var x0 := maxi(0, int(floor(cx)) - ri)
-		var x1 := mini(159, int(ceil(cx)) + ri)
+		var x1 := mini(gw - 1, int(ceil(cx)) + ri)
 		var y0 := maxi(0, int(floor(cy)) - ri)
-		var y1 := mini(119, int(ceil(cy)) + ri)
+		var y1 := mini(gh - 1, int(ceil(cy)) + ri)
 		var sign_w: float = 1.0 if w > 0.0 else -1.0
 		var touched := {}
 		for y in range(y0, y1 + 1):
-			var row: int = y * 160
+			var row: int = y * gw
 			for x in range(x0, x1 + 1):
 				var i: int = row + x
 				if grid.solid[i] != 0:
@@ -691,7 +695,6 @@ func _transport_particles_on_gears(dt: float) -> void:
 					continue
 				if _rng.randf() > move_prob:
 					continue
-				# 화면 좌표(y 아래)에서 +ω는 시계 방향. 회전 미분이 (-y, x)이므로 접선 = (-dy, dx) × sign_w.
 				var tx: float = -dy * sign_w
 				var ty: float = dx * sign_w
 				var sx := 0
@@ -712,12 +715,14 @@ func _transport_particles_on_gears(dt: float) -> void:
 
 
 func _try_particle_step(x: int, y: int, nx: int, ny: int) -> int:
-	if nx < 0 or nx >= 160 or ny < 0 or ny >= 120:
+	var gw: int = grid.w
+	var gh: int = grid.h
+	if nx < 0 or nx >= gw or ny < 0 or ny >= gh:
 		return -1
-	var j: int = ny * 160 + nx
+	var j: int = ny * gw + nx
 	if grid.solid[j] != 0 or int(grid.cells[j]) != 0:
 		return -1
-	grid._move(y * 160 + x, j)
+	grid._move(y * gw + x, j)
 	return j
 
 
@@ -725,18 +730,22 @@ func _try_particle_step(x: int, y: int, nx: int, ny: int) -> int:
 func _pull_iron_particles() -> void:
 	if grid == null:
 		return
+	var gcs: float = grid.cell_size
+	var gw: int = grid.w
+	var gh: int = grid.h
 	for mg in magnets:
 		if not bool(mg.powered):
 			continue
 		var turns: int = int(mg.turns)
-		var mx: float = float(mg.pos.x)
-		var my: float = float(mg.pos.y)
-		var x0 := maxi(0, int(floor(mx - MAGNET_RANGE)))
-		var x1 := mini(159, int(ceil(mx + MAGNET_RANGE)))
-		var y0 := maxi(0, int(floor(my - MAGNET_RANGE)))
-		var y1 := mini(119, int(ceil(my + MAGNET_RANGE)))
+		var mx: float = float(mg.pos.x) / gcs
+		var my: float = float(mg.pos.y) / gcs
+		var range_cells: float = MAGNET_RANGE / gcs
+		var x0 := maxi(0, int(floor(mx - range_cells)))
+		var x1 := mini(gw - 1, int(ceil(mx + range_cells)))
+		var y0 := maxi(0, int(floor(my - range_cells)))
+		var y1 := mini(gh - 1, int(ceil(my + range_cells)))
 		for y in range(y0, y1 + 1):
-			var row: int = y * 160
+			var row: int = y * gw
 			for x in range(x0, x1 + 1):
 				var i: int = row + x
 				if int(grid.cells[i]) != Materials.IRON:
@@ -744,7 +753,7 @@ func _pull_iron_particles() -> void:
 				var dx: float = mx - float(x)
 				var dy: float = my - float(y)
 				var d: float = sqrt(dx * dx + dy * dy)
-				if d > MAGNET_RANGE or d < 1.0:
+				if d > range_cells or d < 1.0:
 					continue
 				var p: float = clampf(float(turns) / 100.0 * MAGNET_PARTICLE_PULL / maxf(1.0, d), 0.0, 1.0)
 				if _rng.randf() > p:
@@ -769,17 +778,20 @@ func _pull_iron_particles() -> void:
 func apply_to_grid(g: RefCounted) -> void:
 	if g == null:
 		return
+	var gcs: float = g.cell_size
+	var gw: int = g.w
+	var gh: int = g.h
 	for gear in gears:
-		var cx: float = float(gear.pos.x)
-		var cy: float = float(gear.pos.y)
-		var r: float = float(gear.radius)
+		var cx: float = float(gear.pos.x) / gcs
+		var cy: float = float(gear.pos.y) / gcs
+		var r: float = float(gear.radius) / gcs
 		var ri := int(ceil(r))
 		var cxi := int(round(cx))
 		var cyi := int(round(cy))
-		for yy in range(maxi(0, cyi - ri), mini(119, cyi + ri) + 1):
+		for yy in range(maxi(0, cyi - ri), mini(gh - 1, cyi + ri) + 1):
 			var dy: float = float(yy) - cy
-			var row: int = yy * 160
-			for xx in range(maxi(0, cxi - ri), mini(159, cxi + ri) + 1):
+			var row: int = yy * gw
+			for xx in range(maxi(0, cxi - ri), mini(gw - 1, cxi + ri) + 1):
 				var dx: float = float(xx) - cx
 				if dx * dx + dy * dy <= r * r:
 					g.mark_solid(row + xx)

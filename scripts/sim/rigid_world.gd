@@ -19,6 +19,12 @@ const GROUND_TOP := 115.0
 const GROUND_THICKNESS := 6.0
 const REFERENCE_Y := 115.0
 const GRAVITY := 980.0
+## 부력 기준 유체(물) 밀도. 격자/강체 공통 근사 단위.
+const WATER_DENSITY := 1.0
+## 그리기 방식으로 만든 구조물(blob)에 쓸 수 있는 재질 → 강체 재질(대표) 대응.
+const BLOB_RIGID_MAP := {
+	4: WOOD, 9: IRON, 8: COPPER, 10: ALUMINUM, 3: STONE, 12: ICE, 11: STONE,
+}
 
 # 강체 재질
 const WOOD := 0
@@ -246,6 +252,256 @@ func spawn_floor(a: Vector2, b: Vector2, material: int = STONE) -> StaticBody2D:
 	return sb
 
 
+## 그리기 방식(중력 물체)으로 그린 픽셀 덩어리를 동적 강체로 만든다.
+## cell_pixels: [[cx, cy, material], ...] 격자 칸 좌표. 서로 연결된 한 덩어리여야 한다.
+## 구조물의 모양(행별 좌우 끝 사이)을 배수 단면(선체+공기실)으로 기억해 모양 기반 부력을 계산한다.
+func spawn_blob_cells(cell_pixels: Array, cell_size_override: float = -1.0, rot: float = 0.0) -> RigidBody2D:
+	ensure_world()
+	if cell_pixels.is_empty():
+		return null
+	var cs: float = cell_size_override
+	if cs <= 0.0:
+		cs = float(grid.cell_size) if grid != null else 1.0
+	var min_cx := 1000000
+	var max_cx := -1000000
+	var min_cy := 1000000
+	var max_cy := -1000000
+	for p in cell_pixels:
+		var cx0 := int(p[0])
+		var cy0 := int(p[1])
+		min_cx = mini(min_cx, cx0)
+		max_cx = maxi(max_cx, cx0)
+		min_cy = mini(min_cy, cy0)
+		max_cy = maxi(max_cy, cy0)
+	var origin_cell := Vector2i((min_cx + max_cx + 1) / 2, (min_cy + max_cy + 1) / 2)
+	var area := cs * cs
+	var total_m := 0.0
+	var com := Vector2.ZERO
+	var pixels: Array = []
+	var pixel_set := {}
+	var hull_map := {}
+	var row_span := {}
+	var mat_cells := {}
+	for p in cell_pixels:
+		var cx := int(p[0])
+		var cy := int(p[1])
+		var mat := int(p[2])
+		if mat < 0 or mat >= Materials.COUNT:
+			continue
+		var kx := cx - origin_cell.x
+		var ky := cy - origin_cell.y
+		var m: float = float(Materials.DENSITY[mat]) * 0.001 * area
+		if m <= 0.0:
+			continue
+		var lx := (float(kx) + 0.5) * cs
+		var ly := (float(ky) + 0.5) * cs
+		total_m += m
+		com += Vector2(lx, ly) * m
+		pixels.append([kx, ky, mat])
+		pixel_set[Vector2i(kx, ky)] = mat
+		hull_map[Vector2i(kx, ky)] = mat
+		if row_span.has(ky):
+			var sp: Array = row_span[ky]
+			if kx < sp[0]:
+				sp[0] = kx
+			if kx > sp[1]:
+				sp[1] = kx
+		else:
+			row_span[ky] = [kx, kx]
+		mat_cells[mat] = int(mat_cells.get(mat, 0)) + 1
+	if total_m <= 0.0 or pixels.is_empty():
+		return null
+	com /= total_m
+	# 행별 좌우 끝 사이의 빈칸 = 배 안쪽 공기실(캐비티). 물에 잠기면 공기실이 물을 밀어내는 부피가 된다.
+	for ky in row_span.keys():
+		var sp2: Array = row_span[ky]
+		for kx in range(int(sp2[0]), int(sp2[1]) + 1):
+			var key := Vector2i(kx, ky)
+			if not hull_map.has(key):
+				hull_map[key] = -1
+	var hull: Array = []
+	var cavity_set := {}
+	var rim_top_ky := 1000000
+	for key in hull_map.keys():
+		hull.append([key.x, key.y, int(hull_map[key])])
+		if int(hull_map[key]) < 0:
+			cavity_set[key] = true
+		else:
+			rim_top_ky = mini(rim_top_ky, key.y)
+	var inertia := 0.0
+	for p in pixels:
+		var lx2 := (float(p[0]) + 0.5) * cs
+		var ly2 := (float(p[1]) + 0.5) * cs
+		var m2: float = float(Materials.DENSITY[int(p[2])]) * 0.001 * area
+		var d := Vector2(lx2, ly2) - com
+		inertia += m2 * (d.x * d.x + d.y * d.y + area / 6.0)
+	var dom_mat := Materials.WOOD
+	var dom_n := -1
+	for mk in mat_cells.keys():
+		if int(mat_cells[mk]) > dom_n:
+			dom_n = int(mat_cells[mk])
+			dom_mat = int(mk)
+	var dom_rigid := int(BLOB_RIGID_MAP.get(dom_mat, STONE))
+	var runs := _blob_greedy_runs(pixel_set, cs)
+	var body := RigidBody2D.new()
+	body.position = Vector2(origin_cell.x * cs, origin_cell.y * cs)
+	body.rotation = rot
+	for run in runs:
+		var rr: Rect2 = run[0]
+		var cshape := CollisionShape2D.new()
+		var shp := RectangleShape2D.new()
+		shp.size = rr.size
+		cshape.shape = shp
+		cshape.position = rr.position + rr.size * 0.5
+		body.add_child(cshape)
+	body.mass = total_m
+	body.inertia = maxf(inertia, 0.000001)
+	_configure_dynamic(body)
+	body.center_of_mass_mode = RigidBody2D.CENTER_OF_MASS_MODE_CUSTOM
+	body.center_of_mass = com
+	body.physics_material_override = _body_material_override_flat(dom_rigid)
+	var bw := float(max_cx - min_cx + 1) * cs
+	var bh := float(max_cy - min_cy + 1) * cs
+	body.set_meta("info", {
+		"kind": "blob", "label": "그린 구조물", "shape": "blob",
+		"size": Vector2(bw, bh), "radius": Vector2(bw, bh).length() * 0.5,
+		"half_height": bh * 0.5,
+		"mass": total_m, "inertia_cells": body.inertia, "drag_factor": 1.0,
+		"color": Materials.COLORS[dom_mat], "material": dom_rigid, "variant": "",
+		"burn_timer": 0, "corrode_timer": 0, "submerged": 0.0, "flooded": 0,
+		"cell_size": cs, "com_local": com, "pixels": pixels, "hull": hull,
+		"pixel_set": pixel_set, "runs": runs, "dom_material": dom_mat, "origin_cell": origin_cell,
+		"cavity_set": cavity_set, "flood_set": {}, "rim_top_ky": rim_top_ky,
+		"rim_cells": _rim_cells_of(hull, rim_top_ky),
+		"bounds_local": Rect2(float(min_cx - origin_cell.x) * cs, float(min_cy - origin_cell.y) * cs, bw, bh),
+	})
+	add_child(body)
+	_apply_damp(body, 0.0)
+	_dynamic.append(body)
+	return body
+
+
+## 맨 윗줄(뱃전) 선체 칸 목록. 뱃전이 수면 아래로 잠기는지 빠르게 본다.
+func _rim_cells_of(hull: Array, rim_top_ky: int) -> Array:
+	var out: Array = []
+	for h in hull:
+		if int(h[2]) >= 0 and int(h[1]) == rim_top_ky:
+			out.append([float(int(h[0]) + 0.5), float(rim_top_ky + 0.5)])
+	return out
+
+
+## 픽셀 집합을 같은 재질이 이어진 직사각형으로 탐욕 병합한다(충돌 셰이프·그리기에 같이 쓴다).
+func _blob_greedy_runs(pixel_set: Dictionary, cs: float) -> Array:
+	var visited := {}
+	var keys: Array = pixel_set.keys()
+	keys.sort_custom(func(a, b): return (a.y < b.y) or (a.y == b.y and a.x < b.x))
+	var runs: Array = []
+	for key in keys:
+		if visited.has(key):
+			continue
+		var kx: int = key.x
+		var ky: int = key.y
+		var mat := int(pixel_set[key])
+		var w_run := 1
+		while true:
+			var nk := Vector2i(kx + w_run, ky)
+			if not pixel_set.has(nk) or visited.has(nk) or int(pixel_set[nk]) != mat:
+				break
+			w_run += 1
+		var h_run := 1
+		while true:
+			var ok := true
+			for dx in range(w_run):
+				var nk2 := Vector2i(kx + dx, ky + h_run)
+				if not pixel_set.has(nk2) or visited.has(nk2) or int(pixel_set[nk2]) != mat:
+					ok = false
+					break
+			if not ok:
+				break
+			h_run += 1
+		for dy in range(h_run):
+			for dx in range(w_run):
+				visited[Vector2i(kx + dx, ky + dy)] = true
+		runs.append([Rect2(float(kx) * cs, float(ky) * cs, float(w_run) * cs, float(h_run) * cs), mat])
+	return runs
+
+
+## 모양 기반 부력(아르키메데스): 물에 잠긴 선체 칸 + 물에 잠긴 '마른 공기실' 칸이 물을 밀어낸다.
+## 공기실은 행별 좌우 끝 사이의 빈칸(배 안쪽)이다. 배가 기울어 뱃전(맨 윗줄)이 수면 아래로
+## 잠기면(=물이 넘쳐 들어오면) 수면 아래 공기실 칸이 침수되어 부력을 잃고 물 무게만큼 가라앉는다.
+## 칸마다 힘을 COM(무게중심) 기준 토크와 함께 더해 기울기·전복이 자연스럽게 나온다.
+func _apply_blob_buoyancy(b: RigidBody2D, info: Dictionary, resample: bool, water_y: float) -> void:
+	if water_y > 9000.0:
+		if resample:
+			info.submerged = 0.0
+			_apply_damp(b, 0.0)
+		return
+	if b.position.y + float(info.radius) < water_y - 0.5:
+		if resample:
+			info.submerged = 0.0
+			_apply_damp(b, 0.0)
+		return
+	var cs: float = float(info.get("cell_size", 1.0))
+	var area: float = cs * cs
+	var rot: float = b.rotation
+	var cr := cos(rot)
+	var sr := sin(rot)
+	var com_local: Vector2 = info.com_local
+	var bx: float = b.position.x
+	var by: float = b.position.y
+	var hull: Array = info.hull
+	var flood_set: Dictionary = info.flood_set
+	# 1) 뱃전(맨 윗줄 선체)에서 가장 낮은 점이 수면 아래로 내려왔는지 매 프레임 본다.
+	var rim_cells: Array = info.get("rim_cells", [])
+	var rim_low := -1.0e9
+	for rc in rim_cells:
+		var wx0: float = float(rc[0]) * cs
+		var wy0: float = float(rc[1]) * cs
+		var ry0: float = by + wx0 * sr + wy0 * cr
+		if ry0 > rim_low:
+			rim_low = ry0
+	# 2) 뱃전이 잠기면 물이 넘쳐, 수면 아래 공기실 칸이 모두 물에 찬다(침수).
+	if rim_low > water_y and flood_set.size() < (info.cavity_set as Dictionary).size():
+		for h in hull:
+			if int(h[2]) < 0:
+				var lx1: float = (float(h[0]) + 0.5) * cs
+				var ly1: float = (float(h[1]) + 0.5) * cs
+				var wy1: float = by + lx1 * sr + ly1 * cr
+				if wy1 > water_y:
+					flood_set[Vector2i(int(h[0]), int(h[1]))] = true
+		info.flooded = flood_set.size()
+	var buoy_f_cell: float = WATER_DENSITY * 0.001 * GRAVITY * area
+	var flood_f_cell: float = WATER_DENSITY * 0.001 * GRAVITY * area
+	var fy := 0.0
+	var torque := 0.0
+	var sub_count := 0
+	for h in hull:
+		var lx: float = (float(h[0]) + 0.5) * cs
+		var ly: float = (float(h[1]) + 0.5) * cs
+		var wy: float = by + lx * sr + ly * cr
+		if wy <= water_y:
+			continue
+		sub_count += 1
+		var rx: float = lx - com_local.x
+		var ry: float = ly - com_local.y
+		var rwx: float = rx * cr - ry * sr
+		if int(h[2]) < 0 and flood_set.has(Vector2i(int(h[0]), int(h[1]))):
+			fy += flood_f_cell
+			torque += rwx * flood_f_cell
+			continue
+		fy -= buoy_f_cell
+		torque += rwx * (-buoy_f_cell)
+	if fy != 0.0:
+		b.apply_central_force(Vector2(0.0, fy))
+	if torque != 0.0:
+		b.apply_torque(torque)
+	if absf(fy) > 0.0000001 or absf(torque) > 0.0000001:
+		b.sleeping = false
+	if resample:
+		info.submerged = clampf(float(sub_count) / float(maxi(1, hull.size())), 0.0, 1.0)
+		_apply_damp(b, float(info.submerged))
+
+
 func _body_material_override_flat(material: int) -> PhysicsMaterial:
 	var pm := PhysicsMaterial.new()
 	pm.friction = MAT_FRICTION[material]
@@ -259,6 +515,8 @@ func set_body_material(b: RigidBody2D, material: int) -> void:
 		return
 	material = clampi(material, 0, MAT_COUNT - 1)
 	var info: Dictionary = b.get_meta("info")
+	if String(info.get("shape", "")) == "blob":
+		return
 	var area := 0.0
 	if info.shape == "circle":
 		area = PI * float(info.radius) * float(info.radius)
@@ -363,6 +621,13 @@ func body_at(world_pos: Vector2) -> RigidBody2D:
 			continue
 		var info: Dictionary = b.get_meta("info")
 		var local := (world_pos - b.position).rotated(-b.rotation)
+		if String(info.shape) == "blob":
+			var bcs: float = float(info.cell_size)
+			var kx := int(floor(local.x / bcs))
+			var ky := int(floor(local.y / bcs))
+			if (info.pixel_set as Dictionary).has(Vector2i(kx, ky)):
+				return b
+			continue
 		if info.shape == "circle":
 			if local.length() <= float(info.radius) + 1.5:
 				return b
@@ -384,57 +649,95 @@ func can_place(pos: Vector2, approx_radius: float) -> bool:
 	return true
 
 
+## 그리기 방식(중력 물체)으로 구조물을 그릴 수 있는 재질인가.
+static func is_blob_material(m: int) -> bool:
+	return BLOB_RIGID_MAP.has(m)
+
+
 # ---------------------------------------------------------------- 입자 ↔ 강체
 
 ## 강체가 차지하는 격자 칸을 solid 마스크로 표시한다 (입자 통과 차단).
+## 격자 칸 크기(cell_size: 160×120 → 1.0, 320×240 → 0.5)에 맞춰 월드 좌표를 칸으로 바꾼다.
 func apply_to_grid(g: RefCounted) -> void:
 	if g == null:
 		return
 	g.clear_solid()
+	var gw: int = g.w
+	var gh: int = g.h
+	var cs: float = g.cell_size
 	for e in _static_rects:
 		if e.kind == "ground" or e.kind == "platform":
 			var r: Rect2 = e.rect
-			var x0 := maxi(0, int(floor(r.position.x)))
-			var x1 := mini(159, int(ceil(r.position.x + r.size.x)) - 1)
-			var y0 := maxi(0, int(floor(r.position.y)))
-			var y1 := mini(119, int(ceil(r.position.y + r.size.y)) - 1)
+			var x0 := maxi(0, int(floor(r.position.x / cs)))
+			var x1 := mini(gw - 1, int(ceil((r.position.x + r.size.x) / cs)) - 1)
+			var y0 := maxi(0, int(floor(r.position.y / cs)))
+			var y1 := mini(gh - 1, int(ceil((r.position.y + r.size.y) / cs)) - 1)
 			for yy in range(y0, y1 + 1):
-				var row := yy * 160
+				var row := yy * gw
 				for xx in range(x0, x1 + 1):
 					g.mark_solid(row + xx)
 	for b in _dynamic:
 		if not is_instance_valid(b):
 			continue
 		var info: Dictionary = b.get_meta("info")
-		if info.shape == "circle":
-			var r: float = info.radius
-			var cx: int = int(round(b.position.x))
-			var cy: int = int(round(b.position.y))
-			var ri := int(ceil(r))
-			for yy in range(maxi(0, cy - ri), mini(119, cy + ri) + 1):
-				var dy := float(yy) - b.position.y
-				var row2 := yy * 160
-				for xx in range(maxi(0, cx - ri), mini(159, cx + ri) + 1):
-					var dx := float(xx) - b.position.x
-					if dx * dx + dy * dy <= r * r:
+		var shape := String(info.shape)
+		if shape == "blob":
+			var bcs: float = float(info.get("cell_size", cs))
+			var rot := b.rotation
+			var cr := cos(rot)
+			var sr := sin(rot)
+			var bx: float = b.position.x
+			var by: float = b.position.y
+			var tilted: bool = absf(rot) > 0.004
+			for px in info.pixels:
+				var lx: float = (float(px[0]) + 0.5) * bcs
+				var ly: float = (float(px[1]) + 0.5) * bcs
+				var wx: float = bx + lx * cr - ly * sr
+				var wy: float = by + lx * sr + ly * cr
+				var gx := int(floor(wx / cs))
+				var gy := int(floor(wy / cs))
+				if gx >= 0 and gx < gw and gy >= 0 and gy < gh:
+					g.mark_solid(gy * gw + gx)
+				if tilted:
+					# 회전한 얇은 벽의 대각선 틈으로 물이 새지 않게 오른쪽·아래 칸도 막는다.
+					if gx + 1 >= 0 and gx + 1 < gw and gy >= 0 and gy < gh:
+						g.mark_solid(gy * gw + gx + 1)
+					if gx >= 0 and gx < gw and gy + 1 >= 0 and gy + 1 < gh:
+						g.mark_solid((gy + 1) * gw + gx)
+			continue
+		if shape == "circle":
+			var r2: float = float(info.radius) / cs
+			var cxw: float = b.position.x / cs
+			var cyw: float = b.position.y / cs
+			var cx: int = int(round(cxw))
+			var cy: int = int(round(cyw))
+			var ri := int(ceil(r2))
+			for yy in range(maxi(0, cy - ri), mini(gh - 1, cy + ri) + 1):
+				var dy := float(yy) - cyw
+				var row2 := yy * gw
+				for xx in range(maxi(0, cx - ri), mini(gw - 1, cx + ri) + 1):
+					var dx := float(xx) - cxw
+					if dx * dx + dy * dy <= r2 * r2:
 						g.mark_solid(row2 + xx)
 		else:
-			var half: Vector2 = info.size * 0.5
+			var half: Vector2 = info.size * 0.5 / cs
 			var ang := b.rotation
 			var ca := cos(-ang)
 			var sa := sin(-ang)
 			var reach := half.length()
-			var cx2: int = int(round(b.position.x))
-			var cy2: int = int(round(b.position.y))
+			var cxw2: float = b.position.x / cs
+			var cyw2: float = b.position.y / cs
+			var cx2: int = int(round(cxw2))
+			var cy2: int = int(round(cyw2))
 			var ri2 := int(ceil(reach))
-			for yy in range(maxi(0, cy2 - ri2), mini(119, cy2 + ri2) + 1):
-				var dy2 := float(yy) - b.position.y
-				var row3 := yy * 160
-				for xx in range(maxi(0, cx2 - ri2), mini(159, cx2 + ri2) + 1):
-					var dx2 := float(xx) - b.position.x
-					var lx := dx2 * ca - dy2 * sa
-					var ly := dx2 * sa + dy2 * ca
-					if absf(lx) <= half.x and absf(ly) <= half.y:
+			for yy in range(maxi(0, cy2 - ri2), mini(gh - 1, cy2 + ri2) + 1):
+				var dy2 := float(yy) - cyw2
+				var row3 := yy * gw
+				for xx in range(maxi(0, cx2 - ri2), mini(gw - 1, cx2 + ri2) + 1):
+					var dx2 := float(xx) - cxw2
+					var lx2 := dx2 * ca - dy2 * sa
+					var ly2 := dx2 * sa + dy2 * ca
+					if absf(lx2) <= half.x and absf(ly2) <= half.y:
 						g.mark_solid(row3 + xx)
 
 
@@ -449,8 +752,13 @@ func interact_with_grid(g: RefCounted) -> void:
 			continue
 		var info: Dictionary = b.get_meta("info")
 		var mat := int(info.material)
-		var box := _body_cell_box(b, info)
-		var scan := _scan_box(g, box)
+		var box := _body_cell_box(b, info, g)
+		var scan: Array
+		if String(info.shape) == "blob":
+			# 그린 구조물은 픽셀 칸만 훑는다(큰 빈 상자를 통째로 스캔하지 않아 비용이 작다).
+			scan = _scan_blob(g, b, info, mat)
+		else:
+			scan = _scan_box(g, box)
 		var contact: float = scan[0]
 		var acid_touch: int = scan[1]
 		var fire_touch: int = scan[2]
@@ -486,14 +794,65 @@ func interact_with_grid(g: RefCounted) -> void:
 		remove_body(b)
 
 
-func _body_cell_box(b: RigidBody2D, info: Dictionary) -> Rect2i:
+func _body_cell_box(b: RigidBody2D, info: Dictionary, g: RefCounted) -> Rect2i:
+	var gw: int = g.w
+	var gh: int = g.h
+	var cs: float = g.cell_size
 	var half: float = float(info.radius)
 	if info.shape != "circle":
 		half = info.size.length() * 0.5
-	var cx := int(round(b.position.x))
-	var cy := int(round(b.position.y))
-	var r := int(ceil(half)) + 1
-	return Rect2i(cx - r, cy - r, r * 2 + 1, r * 2 + 1)
+	var cx := int(round(b.position.x / cs))
+	var cy := int(round(b.position.y / cs))
+	var r := int(ceil(half / cs)) + 1
+	return Rect2i(maxi(0, cx - r), maxi(0, cy - r), mini(gw, cx + r + 1) - maxi(0, cx - r), mini(gh, cy + r + 1) - maxi(0, cy - r))
+
+
+## 그린 구조물(blob)용 반응 스캔: 선체 픽셀 칸의 온도·불·산성액만 확인한다.
+func _scan_blob(g: RefCounted, b: RigidBody2D, info: Dictionary, mat: int) -> Array:
+	var best := 20.0
+	var acid := 0
+	var hot := 0
+	var needs_burn: bool = MAT_FLAMMABLE[mat] and not g.in_vacuum
+	var needs_melt: bool = mat == ICE
+	var needs_acid: bool = MAT_CORRODIBLE[mat]
+	if not (needs_burn or needs_melt or needs_acid):
+		return [best, 0, 0]
+	var gw: int = g.w
+	var gh: int = g.h
+	var gcs: float = g.cell_size
+	var bcs: float = float(info.get("cell_size", gcs))
+	var rot: float = b.rotation
+	var cr := cos(rot)
+	var sr := sin(rot)
+	var bx: float = b.position.x
+	var by: float = b.position.y
+	var cells: PackedByteArray = g.cells
+	var temps: PackedFloat32Array = g.temp
+	for px in info.pixels:
+		var lx: float = (float(px[0]) + 0.5) * bcs
+		var ly: float = (float(px[1]) + 0.5) * bcs
+		var gx := int(floor((bx + lx * cr - ly * sr) / gcs))
+		var gy := int(floor((by + lx * sr + ly * cr) / gcs))
+		if gx < 0 or gx >= gw or gy < 0 or gy >= gh:
+			continue
+		var i := gy * gw + gx
+		var t := temps[i]
+		if t > best:
+			best = t
+		if needs_burn or needs_melt:
+			var mm := int(cells[i])
+			if mm == Materials.FIRE or mm == Materials.LAVA:
+				hot += 1
+		if needs_acid:
+			for d in [-1, 1, -gw, gw]:
+				var j: int = i + d
+				if d == -1 and gx == 0:
+					continue
+				if d == 1 and gx == gw - 1:
+					continue
+				if j >= 0 and j < gw * gh and int(cells[j]) == Materials.ACID:
+					acid += 1
+	return [best, acid, hot]
 
 
 ## 상자 안을 한 번 훑어 [최고 온도, 산성액 칸 수, 불·용암 칸 수]를 돌려준다.
@@ -503,9 +862,11 @@ func _scan_box(g: RefCounted, box: Rect2i) -> Array:
 	var hot := 0
 	var cells: PackedByteArray = g.cells
 	var temps: PackedFloat32Array = g.temp
-	for yy in range(maxi(0, box.position.y), mini(119, box.position.y + box.size.y - 1) + 1):
-		var row := yy * 160
-		for xx in range(maxi(0, box.position.x), mini(159, box.position.x + box.size.x - 1) + 1):
+	var gw: int = g.w
+	var gh: int = g.h
+	for yy in range(maxi(0, box.position.y), mini(gh - 1, box.position.y + box.size.y - 1) + 1):
+		var row := yy * gw
+		for xx in range(maxi(0, box.position.x), mini(gw - 1, box.position.x + box.size.x - 1) + 1):
 			var i := row + xx
 			var t := temps[i]
 			if t > best:
@@ -522,13 +883,17 @@ func _spawn_cells_in_box(g: RefCounted, box: Rect2i, material: int, count: int) 
 	if count <= 0:
 		return
 	var tries := count * 4
+	var gw: int = g.w
+	var gh: int = g.h
 	while tries > 0 and count > 0:
 		tries -= 1
 		var xx := box.position.x + (_rng.randi() % maxi(1, box.size.x))
 		var yy := box.position.y + (_rng.randi() % maxi(1, box.size.y))
-		if g.in_bounds(xx, yy) and int(g.cells[yy * 160 + xx]) == Materials.EMPTY and g.solid[yy * 160 + xx] == 0:
-			g.set_cell(xx, yy, material)
-			count -= 1
+		if xx >= 0 and xx < gw and yy >= 0 and yy < gh:
+			var i := yy * gw + xx
+			if int(g.cells[i]) == Materials.EMPTY and g.solid[i] == 0:
+				g.set_cell(xx, yy, material)
+				count -= 1
 
 
 # ---------------------------------------------------------------- 부력
@@ -538,10 +903,16 @@ func _physics_process(_delta: float) -> void:
 		return
 	_phys_frame += 1
 	var resample: bool = (_phys_frame % 3) == 0
+	var water_y := 9999.0
+	if int(grid.surface_y) < 999:
+		water_y = float(grid.surface_y) * float(grid.cell_size)
 	for b in _dynamic:
 		if not is_instance_valid(b):
 			continue
 		var info: Dictionary = b.get_meta("info")
+		if String(info.shape) == "blob":
+			_apply_blob_buoyancy(b, info, resample, water_y)
+			continue
 		var frac: float = float(info.get("submerged", 0.0))
 		if resample:
 			frac = _liquid_fraction(info, b.position, b.rotation)
@@ -572,8 +943,7 @@ func _liquid_fraction(info: Dictionary, pos: Vector2, _rot: float) -> float:
 	var table: int = grid.surface_y
 	if table >= 999:
 		return 0.0
-	# 물 밖으로 나간 물체까지 잠기지 않도록 몸체 위 8칸보다 더 위의 물높이는 인정하지 않는다
-	return clampf((bottom - float(table)) / h, 0.0, 1.0)
+	return clampf((bottom - float(table) * float(grid.cell_size)) / h, 0.0, 1.0)
 
 
 # ---------------------------------------------------------------- 저장 / 불러오기 (alpha.4)
@@ -585,7 +955,7 @@ func to_save_dict() -> Dictionary:
 		if not is_instance_valid(b):
 			continue
 		var info: Dictionary = b.get_meta("info")
-		bodies.append({
+		var entry := {
 			"shape": String(info.shape),
 			"kind": String(info.kind),
 			"variant": String(info.variant),
@@ -597,7 +967,15 @@ func to_save_dict() -> Dictionary:
 			"rot": b.rotation,
 			"lin": [b.linear_velocity.x, b.linear_velocity.y],
 			"ang": b.angular_velocity,
-		})
+		}
+		if String(info.shape) == "blob":
+			var saved_px: Array = []
+			var oc: Vector2i = info.origin_cell
+			for px in info.pixels:
+				saved_px.append([int(px[0]) + oc.x, int(px[1]) + oc.y, int(px[2])])
+			entry["blob_pixels"] = saved_px
+			entry["blob_cell_size"] = float(info.cell_size)
+		bodies.append(entry)
 	var platforms: Array = []
 	for e in _static_rects:
 		if e.kind == "platform":
@@ -641,6 +1019,21 @@ func from_save_dict(d: Dictionary) -> bool:
 		var mat := int(bd.get("material", WOOD))
 		var shape := String(bd.get("shape", "rect"))
 		var body: RigidBody2D = null
+		if shape == "blob":
+			var px_list: Array = bd.get("blob_pixels", [])
+			var bcs: float = float(bd.get("blob_cell_size", 1.0))
+			var cell_pixels: Array = []
+			for px in px_list:
+				if typeof(px) == TYPE_ARRAY and px.size() >= 3:
+					cell_pixels.append([int(px[0]), int(px[1]), int(px[2])])
+			body = spawn_blob_cells(cell_pixels, bcs, 0.0)
+			if body != null:
+				body.position = pos
+				body.rotation = float(bd.get("rot", 0.0))
+				body.linear_velocity = _arr_vec2(bd.get("lin", [0.0, 0.0]))
+				body.angular_velocity = float(bd.get("ang", 0.0))
+				body.sleeping = false
+			continue
 		if shape == "circle":
 			body = spawn_ball(pos, String(bd.get("variant", "ball")), mat)
 		else:

@@ -7,6 +7,8 @@ signal pointer_dragged(world_pos: Vector2, delta_world: Vector2)
 signal pointer_released(world_pos: Vector2)
 signal pointer_cancelled()
 
+const Materials = preload("res://scripts/sim/materials.gd")
+
 const WORLD_SIZE := Vector2(160.0, 120.0)
 const MIN_ZOOM := 0.75
 const MAX_ZOOM := 5.0
@@ -37,6 +39,8 @@ var floor_preview_to := Vector2.ZERO
 var _mouse_down := false
 var _last_world := Vector2.ZERO
 var _touches: Dictionary = {}
+## 서랍·대화상자 등 UI가 덮은 화면 영역(뷰포트 좌표). 여기서 시작한 터치는 캔버스가 받지 않는다.
+var blocked_rects: Array = []
 var _gesture_active := false
 var _gesture_start_dist := 1.0
 var _gesture_start_zoom := 1.0
@@ -126,8 +130,17 @@ func _gui_input(event: InputEvent) -> void:
 			accept_event()
 
 
+func _is_blocked(vp_pos: Vector2) -> bool:
+	for r in blocked_rects:
+		if (r as Rect2).has_point(vp_pos):
+			return true
+	return false
+
+
 func _input(event: InputEvent) -> void:
 	if event is InputEventScreenTouch:
+		if event.pressed and _is_blocked(event.position):
+			return
 		var p := _to_local_from_viewport(event.position)
 		if event.pressed:
 			if Rect2(Vector2.ZERO, size).has_point(p):
@@ -404,6 +417,16 @@ func _draw_body(b: RigidBody2D) -> void:
 			var perp := dir.orthogonal()
 			draw_line(pos - dir * r * 0.5 + perp * r * 0.15, pos + dir * r * 0.55 - perp * r * 0.10, color.darkened(0.30), 0.5)
 			draw_line(pos - dir * r * 0.45 - perp * r * 0.20, pos + dir * r * 0.40 + perp * r * 0.25, color.darkened(0.30), 0.5)
+	elif String(info.shape) == "blob":
+		var origin2 := get_view_origin()
+		var s2 := get_view_scale()
+		draw_set_transform(origin2 + b.position * s2, b.rotation, Vector2(s2, s2))
+		for run in info.runs:
+			var rr: Rect2 = run[0]
+			var mc: Color = Materials.COLORS[int(run[1])]
+			draw_rect(rr, mc)
+			draw_rect(rr, mc.lightened(0.32), false, 0.25)
+		draw_set_transform(origin2, 0.0, Vector2(s2, s2))
 	else:
 		var origin := get_view_origin()
 		var s := get_view_scale()
@@ -421,6 +444,11 @@ func _draw_selection(b: RigidBody2D, origin: Vector2, s: float) -> void:
 	var c := Color(1.0, 0.86, 0.25)
 	if info.shape == "circle":
 		draw_arc(b.position, float(info.radius) + 1.3, 0.0, TAU, 32, c, 0.8)
+	elif String(info.shape) == "blob":
+		draw_set_transform(origin + b.position * s, b.rotation, Vector2(s, s))
+		var bnd: Rect2 = info.bounds_local
+		draw_rect(bnd.grow(0.8), c, false, 0.8)
+		draw_set_transform(origin, 0.0, Vector2(s, s))
 	else:
 		draw_set_transform(origin + b.position * s, b.rotation, Vector2(s, s))
 		var sz: Vector2 = info.size + Vector2(2.4, 2.4)

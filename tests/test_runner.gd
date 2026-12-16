@@ -1,5 +1,5 @@
 extends SceneTree
-## 헤드리스 자동 검증 (alpha.4): `godot --headless --path . -s res://tests/test_runner.gd`
+## 헤드리스 자동 검증 (alpha.5): `godot --headless --path . -s res://tests/test_runner.gd`
 ## 통과/실패를 출력하고, 실패가 있으면 종료 코드 1.
 
 const Materials = preload("res://scripts/sim/materials.gd")
@@ -36,7 +36,7 @@ func _initialize() -> void:
 
 
 func _run() -> void:
-	print("=== Sandbox Lab alpha.4 headless tests ===")
+	print("=== Sandbox Lab alpha.5 headless tests ===")
 	_test_materials()
 	_test_palette()
 	_test_grid_basics()
@@ -65,6 +65,12 @@ func _run() -> void:
 	await _test_save_load_slots()
 	await _test_machine_ui()
 	await _test_layout()
+	await _test_clear_all()
+	await _test_screen_modes()
+	await _test_gravity_draw()
+	await _test_shape_buoyancy()
+	await _test_drawers_and_touch()
+	await _test_boat_preset()
 	print("=== RESULT: %d passed, %d failed ===" % [passed, failed])
 	if failed > 0:
 		for l in _fail_lines:
@@ -372,7 +378,7 @@ func _count_region(g, m: int, x0: int, x1: int, y0: int, y1: int) -> int:
 func _count(g, m: int) -> int:
 	var n := 0
 	var cs: PackedByteArray = g.cells
-	for i in range(CAGrid.N):
+	for i in range(cs.size()):
 		if cs[i] == m:
 			n += 1
 	return n
@@ -805,7 +811,7 @@ func _test_main_ui() -> void:
 	await process_frame
 	check(main.grid != null and main.rigid != null, "모델 생성")
 	check(main._canvas != null and main._energy_panel != null and main._hud_label != null, "UI 구성 요소 생성")
-	check(main._tab_buttons.has("elements") and main._tab_buttons.has("metals") and main._tab_buttons.has("rigid") and main._tab_buttons.has("medium"), "카테고리 탭 4개")
+	check(main._tab_buttons.has("elements") and main._tab_buttons.has("metals") and main._tab_buttons.has("rigid") and main._tab_buttons.has("machine"), "카테고리 탭 4개(원소·금속·강체·도구·기계·전기)")
 
 	# 원소 탭: 모든 물질 버튼이 있고, 누르면 현재 물질이 바뀐다
 	main._on_tab_pressed("elements")
@@ -823,12 +829,11 @@ func _test_main_ui() -> void:
 	main._select_tool("mat_%d" % Materials.HEATER)
 	check(main._current_material == Materials.HEATER, "히터 도구 선택")
 
-	# 매질 탭
-	main._on_tab_pressed("medium")
-	main._select_tool("med_0")
-	check(main._medium_level == 0 and main.grid.in_vacuum, "매질 탭에서 진공 선택 → 격자가 진공")
-	main._select_tool("med_2")
-	check(main._medium_level == 2 and not main.grid.in_vacuum, "매질 탭에서 보통 공기 복귀")
+	# 매질(왼쪽 설정 서랍 버튼)
+	main._on_medium_pressed(0)
+	check(main._medium_level == 0 and main.grid.in_vacuum and main._medium_buttons[0].button_pressed, "설정 서랍에서 진공 선택 → 격자가 진공")
+	main._on_medium_pressed(2)
+	check(main._medium_level == 2 and not main.grid.in_vacuum and main._medium_buttons[2].button_pressed, "설정 서랍에서 보통 공기 복귀")
 
 	# 강체 탭 + 재질 버튼
 	main._on_tab_pressed("rigid")
@@ -935,32 +940,67 @@ func _test_presets() -> void:
 # ---------------------------------------------------------------- 20 화면 방향
 
 func _test_layout() -> void:
-	print("[20] responsive layout")
+	print("[20] responsive layout (drawers)")
 	var main = load("res://main.tscn").instantiate()
 	root.add_child(main)
 	await process_frame
 	await process_frame
-	# 가로
 	main.size = Vector2(1280, 720)
 	main._apply_layout()
 	await process_frame
 	check(not main._is_portrait, "가로 화면 판정")
-	check(main._palette_panel.get_parent() == main._side_slot, "가로에서는 팔레트가 왼쪽")
-	check(main._tool_grid.columns == 2, "가로에서는 도구 2열")
+	check(main._settings_drawer != null and main._tools_drawer != null and main._settings_button != null and main._tools_button != null, "좌우 서랍과 토글 버튼 존재")
+	# 가로: 두 서랍 접으면 캔버스가 화면 대부분
+	main._set_settings_open(false, false)
+	main._set_tools_open(false, false)
+	await process_frame
+	check(not main._settings_drawer.visible and not main._tools_drawer.visible, "가로: 두 서랍 접힘")
+	var area: Rect2 = main._canvas_holder.get_global_rect()
+	check(area.size.x >= 1270.0 and area.size.y >= 650.0, "가로: 서랍 접으면 캔버스가 화면 대부분", str(area))
+	check(main._settings_button.custom_minimum_size.y >= 44.0 and main._tools_button.custom_minimum_size.y >= 44.0, "서랍 토글 버튼 높이 44 이상")
+	# 왼쪽 설정 서랍
+	main._toggle_settings_drawer()
+	await process_frame
+	await process_frame
+	check(main._settings_open and main._settings_drawer.visible and main._settings_button.button_pressed, "⚙ 설정 버튼으로 왼쪽 서랍 펼침")
+	check(_rect_inside(main._settings_drawer.get_global_rect(), main.get_global_rect()), "가로: 설정 서랍이 화면 안에 들어옴", str(main._settings_drawer.get_global_rect()))
+	check(_rect_inside(main._settings_drawer.get_global_rect(), area), "가로: 설정 서랍이 캔버스 영역 안에 떠 있음")
+	# 오른쪽 도구 서랍
+	main._set_settings_open(false, false)
+	main._set_tools_open(true, false)
+	await process_frame
+	await process_frame
+	check(main._tools_open and main._tools_drawer.visible and main._tools_button.button_pressed, "🛠 도구 버튼으로 오른쪽 서랍 펼침")
+	check(_rect_inside(main._tools_drawer.get_global_rect(), main.get_global_rect()), "가로: 도구 서랍이 화면 안에 들어옴", str(main._tools_drawer.get_global_rect()))
+	check(main._tool_grid.columns == 2, "가로: 도구 2열")
+	# 둘 다 펼쳐도 서로 겹치지 않음
+	main._set_settings_open(true, false)
+	await process_frame
+	await process_frame
+	check(not _rect_overlap(main._settings_drawer.get_global_rect(), main._tools_drawer.get_global_rect()), "가로: 좌우 서랍이 서로 겹치지 않음")
 	# 세로
 	main.size = Vector2(720, 1280)
 	main._apply_layout()
 	await process_frame
+	await process_frame
 	check(main._is_portrait, "세로 화면 판정")
-	check(main._palette_panel.get_parent() == main._bottom_slot, "세로에서는 팔레트가 아래")
-	check(main._tool_grid.columns == 4, "세로에서는 도구 4열")
-	check(main._palette_panel.custom_minimum_size.y >= 240.0, "세로 팔레트 높이 확보")
+	check(_rect_inside(main._settings_drawer.get_global_rect(), main.get_global_rect()), "세로: 설정 서랍이 화면 안에 들어옴", str(main._settings_drawer.get_global_rect()))
+	check(_rect_inside(main._tools_drawer.get_global_rect(), main.get_global_rect()), "세로: 도구 서랍이 화면 안에 들어옴", str(main._tools_drawer.get_global_rect()))
+	check(not _rect_overlap(main._settings_drawer.get_global_rect(), main._tools_drawer.get_global_rect()), "세로: 좌우 서랍이 서로 겹치지 않음")
+	check(not main._title_label.visible and not main._ver_label.visible, "세로: 제목·버전 숨기고 HUD 압축")
+	# 세로에서 두 서랍 접으면 캔버스 최대
+	main._set_settings_open(false, false)
+	main._set_tools_open(false, false)
+	await process_frame
+	var area2: Rect2 = main._canvas_holder.get_global_rect()
+	check(area2.size.x >= 700.0 and area2.size.y >= 1200.0, "세로: 서랍 접으면 캔버스가 화면 대부분", str(area2))
 	# 다시 가로
 	main.size = Vector2(1280, 720)
 	main._apply_layout()
 	await process_frame
-	check(main._palette_panel.get_parent() == main._side_slot, "다시 가로로 돌아옴")
+	check(not main._is_portrait, "다시 가로로 돌아옴")
 	main.queue_free()
+	await process_frame
 	await process_frame
 
 
@@ -1374,7 +1414,8 @@ func _test_crane_preset() -> void:
 	root.add_child(main)
 	await process_frame
 	await process_frame
-	check(main._preset_option.item_count == 6, "프리셋 6개(크레인 추가)", str(main._preset_option.item_count))
+	check(main._preset_option.item_count == 7, "프리셋 7개(크레인·철배 실험)", str(main._preset_option.item_count))
+	check(main.PRESET_NAMES.has("철배 vs 쇠덩어리 부력 실험"), "프리셋 목록에 철배 vs 쇠덩어리 부력 실험")
 	main._on_preset_selected(5)
 	await process_frame
 	check(main.machines.motors.size() == 1 and main.machines.gears.size() == 3 and main.machines.magnets.size() == 1 and main.machines.switches.size() == 1 and main.machines.batteries.size() == 1, "크레인 프리셋: 모터·기어 3·스위치·전지·전자석 배치", "%d/%d/%d/%d/%d" % [main.machines.motors.size(), main.machines.gears.size(), main.machines.magnets.size(), main.machines.switches.size(), main.machines.batteries.size()])
@@ -1655,6 +1696,10 @@ func _test_machine_ui() -> void:
 	check(gear_txt.contains("RPM") and gear_txt.contains("기어비") and gear_txt.contains("토크"), "기어 계기판: RPM·기어비·토크 표시")
 	main._on_pointer_released(Vector2(52.8, 40))
 	# 가로 화면: 기계 계기판·저장 대화상자가 캔버스 안에 들어온다
+	main._set_tools_open(true, false)
+	main._set_settings_open(true, false)
+	await process_frame
+	await process_frame
 	main._on_pointer_pressed(Vector2(80, 70))
 	await process_frame
 	var holder: Rect2 = main._canvas_holder.get_global_rect()
@@ -1674,9 +1719,9 @@ func _test_machine_ui() -> void:
 	check(not main._save_dialog.visible, "UI 불러오기 버튼: 불러온 뒤 대화상자 닫힘")
 	SaveSystem.delete_slot(1)
 	# 탭·버튼 겹침 확인 (가로)
-	check(_rect_inside(main._tab_buttons["machine"].get_global_rect(), main._palette_panel.get_global_rect()), "가로: 기계·전기 탭이 팔레트 안에 들어옴")
+	check(_rect_inside(main._tab_buttons["machine"].get_global_rect(), main._tools_drawer.get_global_rect()), "가로: 기계·전기 탭이 도구 서랍 안에 들어옴")
 	check(not _rect_overlap(main._tab_buttons["machine"].get_global_rect(), main._tool_scroll.get_global_rect()), "가로: 기계·전기 탭과 도구 목록이 겹치지 않음")
-	check(_rect_inside(main._save_button.get_global_rect(), main.get_global_rect()), "가로: 저장·불러오기 버튼이 화면 안에 있음")
+	check(_rect_inside(main._save_button.get_global_rect(), main._settings_drawer.get_global_rect()), "가로: 저장·불러오기 버튼이 설정 서랍 안에 있음")
 	# 세로 화면
 	main.size = Vector2(720, 1280)
 	main._apply_layout()
@@ -1684,10 +1729,10 @@ func _test_machine_ui() -> void:
 	await process_frame
 	main._on_tab_pressed("machine")
 	await process_frame
-	check(main._is_portrait and _rect_inside(main._tab_buttons["machine"].get_global_rect(), main._palette_panel.get_global_rect()), "세로: 기계·전기 탭이 아래 팔레트 안에 들어옴")
+	check(main._is_portrait and _rect_inside(main._tab_buttons["machine"].get_global_rect(), main._tools_drawer.get_global_rect()), "세로: 기계·전기 탭이 도구 서랍 안에 들어옴")
 	check(not _rect_overlap(main._tab_buttons["machine"].get_global_rect(), main._tool_scroll.get_global_rect()), "세로: 기계·전기 탭과 도구 목록이 겹치지 않음")
 	check(_rect_inside(main._save_button.get_global_rect(), main.get_global_rect()), "세로: 저장·불러오기 버튼이 화면 안에 있음")
-	check(main._tool_grid.columns == 4, "세로: 기계 탭 도구 4열")
+	check(main._tool_grid.columns == 2, "세로: 기계 탭 도구 2열(큼직한 버튼)")
 	# 세로에서 계기판·대화상자 크기 확인
 	main._on_pointer_pressed(Vector2(80, 70))
 	await process_frame
@@ -1700,13 +1745,531 @@ func _test_machine_ui() -> void:
 	var drect2: Rect2 = main._save_dialog.get_global_rect()
 	check(drect2.position.x >= holder2.position.x - 0.5 and drect2.end.x <= holder2.end.x + 0.5 and drect2.position.y >= holder2.position.y - 0.5 and drect2.end.y <= holder2.end.y + 0.5, "세로: 저장 대화상자가 캔버스 안에 들어옴", "dialog=%s holder=%s" % [str(drect2), str(holder2)])
 	main._on_save_dialog_close()
-	# 전체 기계 탭 소개(도구 버튼이 팔레트 너비를 넘지 않는지)
+	# 도구 버튼이 도구 서랍 너비를 넘지 않는지
 	for id in main._tool_buttons.keys():
 		var br: Rect2 = main._tool_buttons[id].get_global_rect()
-		if br.end.x > main._palette_panel.get_global_rect().end.x + 0.5:
-			check(false, "세로: 도구 버튼이 팔레트 밖으로 넘침", id)
+		if br.end.x > main._tools_drawer.get_global_rect().end.x + 0.5:
+			check(false, "세로: 도구 버튼이 도구 서랍 밖으로 넘침", id)
 			break
-	check(true, "세로: 기계 탭 도구 버튼이 팔레트 안에 들어옴")
+	check(true, "세로: 기계 탭 도구 버튼이 도구 서랍 안에 들어옴")
+	main.queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 29 전체 지우기 (alpha.5)
+
+func _test_clear_all() -> void:
+	print("[29] clear all")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	main.paused = true
+	await process_frame
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	main._on_preset_selected(4)
+	for i in range(10):
+		main._simulate_tick()
+	main._on_tab_pressed("machine")
+	main._select_tool("motor_cont")
+	main._on_pointer_pressed(Vector2(20, 20))
+	main._on_pointer_released(Vector2(20, 20))
+	main._select_tool("battery")
+	main._on_pointer_pressed(Vector2(40, 20))
+	main._on_pointer_released(Vector2(40, 20))
+	main._on_tab_pressed("rigid")
+	main._select_tool("box")
+	main._on_pointer_pressed(Vector2(60, 20))
+	main._on_pointer_released(Vector2(60, 20))
+	main._select_tool("floor")
+	main._on_pointer_pressed(Vector2(20, 100))
+	main._on_pointer_dragged(Vector2(60, 100), Vector2(40, 0))
+	main._on_pointer_released(Vector2(60, 100))
+	var has_before: bool = main.grid.active_count > 0 and main.rigid.get_dynamic_count() >= 1 and main.rigid.get_static_rects().size() >= 2 and main.machines.motors.size() == 1 and main.machines.batteries.size() == 1
+	check(has_before, "전체 지우기 전: 입자·강체·플랫폼·기계 있음", "입자 %d·강체 %d·기계 %d" % [main.grid.active_count, main.rigid.get_dynamic_count(), main.machines.motors.size()])
+	main._on_clear_all_pressed()
+	await process_frame
+	check(main._clear_dialog.visible, "전체 지우기 확인 대화상자 열림")
+	main._on_clear_cancel()
+	await process_frame
+	check(not main._clear_dialog.visible, "취소하면 대화상자 닫힘")
+	check(main.grid.active_count > 0 and main.rigid.get_dynamic_count() >= 1 and main.machines.motors.size() == 1, "취소하면 내용 그대로 유지")
+	main._on_clear_all_pressed()
+	await process_frame
+	check(main._clear_dialog.visible, "다시 열면 확인 대화상자 표시")
+	main._on_clear_confirm()
+	await process_frame
+	check(not main._clear_dialog.visible, "확인하면 대화상자 닫힘")
+	check(main.grid.active_count == 0 and _count(main.grid, Materials.WATER) == 0 and _count(main.grid, Materials.COPPER) == 0, "전체 지우기: 원소 격자 비움", "active=%d" % main.grid.active_count)
+	check(main.rigid.get_dynamic_count() == 0 and main.rigid.get_bodies().size() == 0, "전체 지우기: 강체 비움")
+	check(main.rigid.get_static_rects().size() == 1, "전체 지우기: 플랫폼까지 비우고 영구 바닥만 남음", str(main.rigid.get_static_rects().size()))
+	check(main.machines.motors.size() == 0 and main.machines.gears.size() == 0 and main.machines.wires.size() == 0 and main.machines.batteries.size() == 0 and main.machines.switches.size() == 0 and main.machines.magnets.size() == 0, "전체 지우기: 기계(모터·기어·전선·전지·스위치·전자석) 비움")
+	main.queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 30 화면 모드 320×240 (alpha.5)
+
+func _test_screen_modes() -> void:
+	print("[30] screen modes (160×120 ↔ 320×240)")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	main.paused = true
+	await process_frame
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	check(main._screen_mode == 0 and main.grid.w == 160 and main.grid.h == 120 and _near(main.grid.cell_size, 1.0, 0.001), "기본 모드 160×120 (칸 1.0)")
+	check(main._mode_buttons.size() == 2 and main._mode_buttons[0].button_pressed, "화면 크기 버튼 2종(기본 선택)")
+	# 160에서 물을 칠한 뒤 320으로 전환 → 칸이 4배로 이어짐
+	main._select_tool("mat_%d" % Materials.WATER)
+	main._on_pointer_pressed(Vector2(30, 30))
+	main._on_pointer_released(Vector2(30, 30))
+	var w160: int = _count(main.grid, Materials.WATER)
+	main._on_screen_mode_pressed(1)
+	await process_frame
+	check(main._screen_mode == 1 and main.grid.w == 320 and main.grid.h == 240, "넓은 정밀 320×240 전환")
+	check(_near(main.grid.cell_size, 0.5, 0.001) and main.grid.thermal_every == 3 and main.grid.cw == 8, "320×240: 입자 절반 크기·온도 주기 3틱·8×8 청크", "cell=%.2f every=%d cw=%d" % [main.grid.cell_size, main.grid.thermal_every, main.grid.cw])
+	check(main.ca_texture.get_width() == 320 and main.ca_texture.get_height() == 240 and main.ca_image.get_width() == 320 and main.ca_image.get_height() == 240, "320×240: 캔버스 텍스처·이미지도 320×240")
+	check(main._mode_buttons[1].button_pressed and not main._mode_buttons[0].button_pressed, "화면 크기 버튼: 320×240 선택 표시")
+	check(_count(main.grid, Materials.WATER) >= w160 * 3, "전환 시 160→320 내용이 4배 칸으로 이어짐", "%d → %d" % [w160, _count(main.grid, Materials.WATER)])
+	# 320에서 붓칠: 월드 (40,30) → 격자 (80,60)
+	main.grid.clear()
+	main._select_tool("mat_%d" % Materials.SAND)
+	main._on_pointer_pressed(Vector2(40, 30))
+	main._on_pointer_released(Vector2(40, 30))
+	check(main.grid.get_cell(80, 60) == Materials.SAND and main.grid.get_cell(81, 61) == Materials.SAND, "320×240: 월드 (40,30) 붓이 절반 크기 격자 (80,60)에 칠해짐")
+	check(_count(main.grid, Materials.SAND) > 20, "320×240: 붓 반경만큼 세밀하게 칠해짐", str(_count(main.grid, Materials.SAND)))
+	# 320×240 증류: 같은 장면이 4배 격자에서 동작
+	main._on_preset_selected(4)
+	check(main.grid.w == 320 and main.grid.h == 240, "320 모드에서 프리셋도 320×240 유지")
+	var g = main.grid
+	check(_count(g, Materials.WATER) > 1000 and _count(g, Materials.GLASS) > 600 and _count(g, Materials.ICE) > 150 and _count(g, Materials.HEATER) > 120, "320×240 증류 프리셋: 물·유리·얼음·히터 4배 배치", "water=%d glass=%d ice=%d heater=%d" % [_count(g, Materials.WATER), _count(g, Materials.GLASS), _count(g, Materials.ICE), _count(g, Materials.HEATER)])
+	var riser := 0
+	var cond := 0
+	var beaker := 0
+	for i in range(1200):
+		main._simulate_tick()
+		if i % 10 == 0:
+			riser = maxi(riser, _count_region(g, Materials.STEAM, 74, 79, 148, 180))
+			cond = maxi(cond, _count_region(g, Materials.STEAM, 112, 200, 148, 194))
+			beaker = maxi(beaker, _count_region(g, Materials.WATER, 200, 248, 202, 224))
+	check(riser > 0, "320×240 증류: 증기가 상승관을 타고 올라감", "riser=%d" % riser)
+	check(cond > 0, "320×240 증류: 증기가 기울어진 냉각관까지 흐름", "cond=%d" % cond)
+	check(beaker >= 100, "320×240 증류: 응결한 물이 반대쪽 비커에 모임", "beaker=%d" % beaker)
+	check(_count_region(g, Materials.WATER, 0, 319, 226, 229) <= 40, "320×240 증류: 관 밖 바닥에 고인 물 거의 없음", str(_count_region(g, Materials.WATER, 0, 319, 226, 229)))
+	# 320×240 열전도: 구리 vs 나무
+	main._perform_clear_all()
+	main._select_medium(2, false)
+	var gh = main.grid
+	for y in range(150, 180):
+		for x in range(100, 140):
+			gh.set_cell(x, y, Materials.COPPER)
+	for x in range(100, 140):
+		for y in range(180, 184):
+			gh.set_cell(x, y, Materials.HEATER)
+	for y in range(150, 180):
+		for x in range(150, 190):
+			gh.set_cell(x, y, Materials.WOOD)
+	for x in range(150, 190):
+		for y in range(180, 184):
+			gh.set_cell(x, y, Materials.HEATER)
+	for i in range(40):
+		main._simulate_tick()
+	var cu_t: float = gh.get_temp(120, 176)
+	var wood_t: float = gh.get_temp(170, 176)
+	check(cu_t > 60.0, "320×240 열전도: 히터 위 구리가 뜨거워짐", "%.1f°C" % cu_t)
+	check(cu_t > wood_t * 1.5, "320×240 열전도: 구리가 나무보다 열을 잘 옮김", "구리 %.1f / 나무 %.1f" % [cu_t, wood_t])
+	# 다시 160으로 전환하면 내용이 160×120으로 돌아온다
+	main._on_screen_mode_pressed(0)
+	await process_frame
+	check(main._screen_mode == 0 and main.grid.w == 160 and main.grid.h == 120 and main.ca_texture.get_width() == 160, "320→160 전환: 격자·텍스처 160×120 복귀")
+	check(_count(main.grid, Materials.COPPER) > 100, "160 복귀 시 내용 유지(구리 블록)", str(_count(main.grid, Materials.COPPER)))
+	main.queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 31 그린 중력 물체 (alpha.5)
+
+func _test_gravity_draw() -> void:
+	print("[31] gravity object drawing")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	main.paused = true
+	await process_frame
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	check(main._draw_mode == 0, "기본 그리기 방식: 고정 벽")
+	main._set_tools_open(true, false)
+	main._on_draw_mode_pressed(1)
+	check(main._draw_mode == 1 and main._draw_mode_buttons[1].button_pressed, "그리기 방식: 중력 물체 선택")
+	main._on_tab_pressed("metals")
+	main._select_tool("mat_%d" % Materials.IRON)
+	main._on_draw_mode_pressed(0)
+	main._select_medium(Medium.Level.NORMAL, false)
+	main._on_pointer_pressed(Vector2(30, 20))
+	main._on_pointer_released(Vector2(30, 20))
+	check(main.rigid.get_dynamic_count() == 0 and _count(main.grid, Materials.IRON) > 0, "고정 벽 모드: 그린 철이 격자 벽으로 남음")
+	main._perform_clear_all()
+	# 중력 물체: 철 막대를 그리면 터치를 뗄 때 강체 1개
+	main._on_draw_mode_pressed(1)
+	main._on_pointer_pressed(Vector2(60, 24))
+	for i in range(1, 8):
+		main._on_pointer_dragged(Vector2(60 + i * 2.0, 24), Vector2(2, 0))
+	main._on_pointer_released(Vector2(74, 24))
+	check(main.rigid.get_dynamic_count() == 1, "중력 물체: 그린 픽셀 덩어리가 강체 1개로 변환", str(main.rigid.get_dynamic_count()))
+	if main.rigid.get_dynamic_count() >= 1:
+		var body = main.rigid.get_bodies()[0]
+		var binfo: Dictionary = body.get_meta("info")
+		check(String(binfo.shape) == "blob" and binfo.pixels.size() >= 20, "그린 구조물: blob 강체·픽셀 보존", "px=%d" % binfo.pixels.size())
+		check(int(binfo.material) == RigidWorld.IRON and _count(main.grid, Materials.IRON) == 0, "그린 철 픽셀은 격자에서 빠져 강체로 변환")
+		var y0: float = body.position.y
+		for f in range(420):
+			if f % 2 == 0:
+				main._simulate_tick()
+			await physics_frame
+		check(body.position.y > y0 + 30.0, "그린 중력 물체가 중력으로 떨어짐", "y %.1f → %.1f" % [y0, body.position.y])
+		var info_b: Dictionary = body.get_meta("info")
+		check(body.position.y + float(info_b.half_height) <= 116.5, "그린 중력 물체가 바닥과 충돌해 그 위에 멈춤", "bottom=%.1f" % (body.position.y + float(info_b.half_height)))
+		check(body.linear_velocity.length() < 6.0, "충돌 후 속도가 거의 0", "v=%.2f" % body.linear_velocity.length())
+		# 저장·불러오기 왕복
+		var px_n: int = binfo.pixels.size()
+		var res_s = main._save_slot(3)
+		check(bool(res_s.get("ok", false)), "그린 구조물 저장 성공")
+		main._perform_clear_all()
+		check(main.rigid.get_dynamic_count() == 0, "지운 뒤 강체 0")
+		var res_l = main._load_slot(3)
+		check(bool(res_l.get("ok", false)) and main.rigid.get_dynamic_count() == 1, "불러오기 후 그린 구조물 복원")
+		if main.rigid.get_dynamic_count() == 1:
+			var lb = main.rigid.get_bodies()[0]
+			var linfo: Dictionary = lb.get_meta("info")
+			check(String(linfo.shape) == "blob" and linfo.pixels.size() == px_n, "불러온 그린 구조물: 픽셀 수 일치", "%d vs %d" % [linfo.pixels.size(), px_n])
+		SaveSystem.delete_slot(3)
+	# 하나의 획으로 L자(비대칭) 나무 구조물 → 떨어지며 충돌하고 기울어진다
+	main._perform_clear_all()
+	main._on_draw_mode_pressed(1)
+	main._select_tool("mat_%d" % Materials.WOOD)
+	main._on_pointer_pressed(Vector2(100, 20))
+	for i in range(1, 9):
+		main._on_pointer_dragged(Vector2(100 + i * 2.0, 20), Vector2(2, 0))
+	for i in range(1, 5):
+		main._on_pointer_dragged(Vector2(116, 20 + i * 2.0), Vector2(0, 2))
+	main._on_pointer_released(Vector2(116, 28))
+	check(main.rigid.get_dynamic_count() == 1, "L자 나무 구조물 그리기 → 강체 1개")
+	var moved_or_turned := false
+	if main.rigid.get_dynamic_count() == 1:
+		var lb2 = main.rigid.get_bodies()[0]
+		for f in range(300):
+			if f % 2 == 0:
+				main._simulate_tick()
+			await physics_frame
+			if absf(lb2.rotation) > 0.02 or lb2.position.y > 60.0:
+				moved_or_turned = true
+		check(moved_or_turned, "비대칭 그린 구조물이 떨어지고 기울며 충돌함", "y=%.1f rot=%.2f" % [lb2.position.y, lb2.rotation])
+	# 끊어진 픽셀 덩어리는 따로 분리
+	var comps: Array = main._split_blob_components([[10, 10, Materials.IRON], [11, 10, Materials.IRON], [30, 10, Materials.WOOD], [31, 10, Materials.WOOD], [31, 11, Materials.WOOD]])
+	check(comps.size() == 2 and comps[0].size() + comps[1].size() == 5, "끊어진 픽셀은 연결 덩어리별로 분리", "components=%d" % comps.size())
+	# 중력 물체 모드라도 물·모래 같은 비고체 재질은 기존처럼 입자로 칠해진다
+	main._perform_clear_all()
+	main._on_draw_mode_pressed(1)
+	main._select_tool("mat_%d" % Materials.SAND)
+	main._on_pointer_pressed(Vector2(40, 20))
+	main._on_pointer_released(Vector2(40, 20))
+	check(main.rigid.get_dynamic_count() == 0 and _count(main.grid, Materials.SAND) > 0, "중력 물체 모드에서도 모래는 입자로 남음")
+	main.queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 32 모양 기반 부력 (alpha.5)
+
+func _boat_cells(left: int, top: int, width: int, height: int, bottom_thick: int, wall_thick: int, mat: int) -> Array:
+	var px: Array = []
+	for y in range(top + height - bottom_thick, top + height):
+		for x in range(left, left + width):
+			px.append([x, y, mat])
+	for y in range(top, top + height - bottom_thick):
+		for x in range(left, left + wall_thick):
+			px.append([x, y, mat])
+		for x in range(left + width - wall_thick, left + width):
+			px.append([x, y, mat])
+	return px
+
+
+func _dry_hull_cells(g, body) -> void:
+	if body == null:
+		return
+	var info: Dictionary = body.get_meta("info")
+	var oc: Vector2i = info.origin_cell
+	for h in info.hull:
+		var gx: int = oc.x + int(h[0])
+		var gy: int = oc.y + int(h[1])
+		if gx >= 0 and gx < g.w and gy >= 0 and gy < g.h:
+			g.set_cell(gx, gy, Materials.EMPTY)
+
+
+func _test_shape_buoyancy() -> void:
+	print("[32] shape-based buoyancy (boat)")
+	var g := CAGrid.new(160, 120)
+	g.reset_rng(41)
+	var host := Node2D.new()
+	root.add_child(host)
+	var rw = RigidWorld.new()
+	host.add_child(rw)
+	rw.set_grid(g)
+	rw.set_medium(Medium.Level.NORMAL)
+	await physics_frame
+	# 수조: 벽 x 6..10, 150..154 / 물 x 10..150, y 60..115
+	for y in range(40, 115):
+		for x in range(6, 10):
+			g.set_cell(x, y, Materials.STONE)
+		for x in range(150, 154):
+			g.set_cell(x, y, Materials.STONE)
+	for y in range(60, 115):
+		for x in range(10, 150):
+			g.set_cell(x, y, Materials.WATER)
+	# 1) 꽉 찬 철 덩어리 16×16 — 가라앉는다
+	var chunk_cells: Array = []
+	for y in range(24, 40):
+		for x in range(14, 30):
+			chunk_cells.append([x, y, Materials.IRON])
+	var chunk = rw.spawn_blob_cells(chunk_cells)
+	# 2) U자 철배(60×24, 바닥 1·벽 1): 선체 106칸(무게 826.8) vs 행 채움 1440칸 → 부력이 더 커서 뜬다
+	var iron_boat = rw.spawn_blob_cells(_boat_cells(34, 49, 60, 24, 1, 1, Materials.IRON), -1.0, 0.05)
+	_dry_hull_cells(g, iron_boat)
+	# 3) U자 유리배(46×24, 바닥 1·벽 1): 밀도 2.5지만 속이 비어 떠오른다
+	var glass_boat = rw.spawn_blob_cells(_boat_cells(100, 44, 46, 24, 1, 1, Materials.GLASS), -1.0, -0.03)
+	_dry_hull_cells(g, glass_boat)
+	check(chunk != null and iron_boat != null and glass_boat != null, "그린 구조물 3개(쇠덩어리·철배·유리배) 생성")
+	if chunk == null or iron_boat == null or glass_boat == null:
+		host.queue_free()
+		return
+	var ih: Dictionary = iron_boat.get_meta("info")
+	check(ih.hull.size() > ih.pixels.size() * 5, "철배 모양: 선체 픽셀보다 행 채움(선체+공기실)이 훨씬 큼", "pixels=%d hull=%d" % [ih.pixels.size(), ih.hull.size()])
+	var glass_h: Dictionary = glass_boat.get_meta("info")
+	check(glass_h.cavity_set.size() > 0, "U자 모양 안쪽 공기실(캐비티) 인식", str(glass_h.cavity_set.size()))
+	var min_iron_y := 999.0
+	var max_iron_y := -999.0
+	for f in range(480):
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+		if f >= 120:
+			min_iron_y = minf(min_iron_y, iron_boat.position.y)
+			max_iron_y = maxf(max_iron_y, iron_boat.position.y)
+	check(chunk.position.y > 100.0, "꽉 찬 철 덩어리는 물에 가라앉음", "y=%.1f" % chunk.position.y)
+	check(iron_boat.position.y < 80.0 and iron_boat.position.y > 35.0, "U자 철배는 물에 뜸(속이 빈 공기실이 물을 밀어냄)", "y=%.1f" % iron_boat.position.y)
+	check(iron_boat.position.y + float(ih.half_height) < 110.0, "뜬 철배는 바닥에 닿지 않음", "bottom=%.1f" % (iron_boat.position.y + float(ih.half_height)))
+	check(int(ih.flooded) == 0, "뜬 철배 공기실은 마른 상태", "flooded=%d" % int(ih.flooded))
+	check(float(ih.submerged) > 0.4 and float(ih.submerged) < 0.8, "뜬 철배의 잠긴 비율이 부력 평형 범위", "%.2f" % float(ih.submerged))
+	check(glass_boat.position.y < 80.0 and glass_boat.position.y > 25.0, "U자 유리배도 물에 뜸", "y=%.1f" % glass_boat.position.y)
+	check(max_iron_y - min_iron_y > 0.02 or absf(iron_boat.rotation) < 0.05, "철배가 물 위에서 출렁이며 기울기가 바로잡힘", "y %.2f~%.2f rot=%.3f" % [min_iron_y, max_iron_y, iron_boat.rotation])
+	# 4) 배 침수: 철배를 물 아래로 눌러 뱃전이 잠기게 하면 물이 넘쳐 부력을 잃고 가라앉는다
+	var y_before: float = iron_boat.position.y
+	iron_boat.position.y = y_before + 13.0
+	iron_boat.linear_velocity = Vector2.ZERO
+	iron_boat.angular_velocity = 0.0
+	for f in range(300):
+		if f % 2 == 0:
+			rw.apply_to_grid(g)
+			g.tick()
+			rw.interact_with_grid(g)
+		await physics_frame
+	check(int(ih.flooded) > 200, "뱃전이 잠기면 공기실에 물이 넘쳐 침수", "flooded=%d" % int(ih.flooded))
+	check(iron_boat.position.y > y_before + 15.0, "침수한 철배는 부력을 잃고 가라앉음", "y %.1f → %.1f" % [y_before, iron_boat.position.y])
+	host.queue_free()
+	await process_frame
+	# 5) 무게 중심이 한쪽으로 쏠린 철배 → 한쪽으로 기운 채 뜬다 (별도 수조)
+	var g2 := CAGrid.new(160, 120)
+	g2.reset_rng(43)
+	var host2 := Node2D.new()
+	root.add_child(host2)
+	var rw2 = RigidWorld.new()
+	host2.add_child(rw2)
+	rw2.set_grid(g2)
+	rw2.set_medium(Medium.Level.NORMAL)
+	await physics_frame
+	for y in range(40, 115):
+		for x in range(6, 10):
+			g2.set_cell(x, y, Materials.STONE)
+		for x in range(150, 154):
+			g2.set_cell(x, y, Materials.STONE)
+	for y in range(60, 115):
+		for x in range(10, 150):
+			g2.set_cell(x, y, Materials.WATER)
+	var asym_cells: Array = _boat_cells(50, 50, 60, 24, 1, 1, Materials.IRON)
+	# 왼쪽 뱃전 위에 추가 철 블록(2×4칸)을 얹어 무게 중심을 왼쪽으로 옮긴다
+	for y in range(46, 50):
+		for x in range(50, 52):
+			asym_cells.append([x, y, Materials.IRON])
+	var asym_boat = rw2.spawn_blob_cells(asym_cells)
+	_dry_hull_cells(g2, asym_boat)
+	check(asym_boat != null, "비대칭 철배 생성")
+	if asym_boat != null:
+		var ah: Dictionary = asym_boat.get_meta("info")
+		for f in range(420):
+			if f % 2 == 0:
+				rw2.apply_to_grid(g2)
+				g2.tick()
+				rw2.interact_with_grid(g2)
+			await physics_frame
+		check(absf(asym_boat.rotation) > 0.02 and asym_boat.position.y < 90.0, "무게 중심이 쏠린 철배는 한쪽으로 기울어 뜸", "rot=%.3f y=%.1f flood=%d" % [asym_boat.rotation, asym_boat.position.y, int(ah.flooded)])
+	host2.queue_free()
+	await process_frame
+	await process_frame
+
+
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 33 서랍 토글·터치 크기 (alpha.5)
+
+func _all_buttons(node: Node, out: Array) -> void:
+	for c in node.get_children():
+		if c is Button:
+			out.append(c)
+		_all_buttons(c, out)
+
+
+func _test_drawers_and_touch() -> void:
+	print("[33] drawer toggles & touch sizes")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	main.paused = true
+	await process_frame
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	await process_frame
+	check(main._tools_open and main._tools_drawer.visible and not main._settings_open and not main._settings_drawer.visible, "처음: 도구 서랍 열림·설정 서랍 닫힘")
+	main._toggle_tools_drawer()
+	await process_frame
+	check(not main._tools_open and not main._tools_drawer.visible and not main._tools_button.button_pressed, "🛠 도구 접기")
+	main._toggle_tools_drawer()
+	await process_frame
+	check(main._tools_open and main._tools_drawer.visible and main._tools_button.button_pressed, "🛠 도구 펼치기")
+	main._toggle_settings_drawer()
+	await process_frame
+	check(main._settings_open and main._settings_drawer.visible and main._settings_button.button_pressed, "⚙ 설정 펼치기")
+	main._toggle_settings_drawer()
+	await process_frame
+	check(not main._settings_open and not main._settings_drawer.visible and not main._settings_button.button_pressed, "⚙ 설정 접기")
+	# 왼쪽 서랍 구성
+	main._set_settings_open(true, false)
+	main._set_tools_open(true, false)
+	await process_frame
+	await process_frame
+	var srect: Rect2 = main._settings_drawer.get_global_rect()
+	check(_rect_inside(main._pause_button.get_global_rect(), srect) and _rect_inside(main._step_button.get_global_rect(), srect), "설정 서랍: 일시정지·한 틱 버튼")
+	check(main._speed_buttons.size() == 4 and main._medium_buttons.size() == 4 and main._mode_buttons.size() == 2, "설정 서랍: 배속 4·매질 4·화면 크기 2 버튼")
+	check(main._preset_option.item_count == 7 and main._preset_option.item_count >= 7, "설정 서랍: 프리셋 7종(철배 실험 포함)", str(main._preset_option.item_count))
+	check(_rect_inside(main._save_button.get_global_rect(), srect) and _rect_inside(main._clear_button.get_global_rect(), srect), "설정 서랍: 저장·불러오기·전체 지우기 버튼")
+	for i in range(main._mode_buttons.size()):
+		check(main._mode_buttons[i].get_global_rect().size.y >= 40.0, "화면 크기 버튼 터치 높이 40 이상", "%.0f" % main._mode_buttons[i].get_global_rect().size.y)
+	# 도구 서랍 구성
+	check(main._tab_buttons.size() == 4 and main._tab_buttons.has("elements") and main._tab_buttons.has("metals") and main._tab_buttons.has("rigid") and main._tab_buttons.has("machine"), "도구 서랍: 카테고리 탭 4개(원소·금속·강체·도구·기계·전기)")
+	check(not main._tab_buttons.has("medium"), "매질 선택은 왼쪽 설정 서랍으로 이동")
+	check(main._draw_mode_buttons.size() == 2 and main._draw_mode_buttons[0].text == "고정 벽" and main._draw_mode_buttons[1].text == "중력 물체", "도구 서랍: 그리기 방식 고정 벽/중력 물체 토글")
+	check(main._brush_buttons.size() == 3, "도구 서랍: 붓 크기 3단계")
+	# 서랍의 모든 버튼이 최소 터치 크기(>=40px) — 보이는 버튼만
+	var btns: Array = []
+	_all_buttons(main._settings_drawer, btns)
+	_all_buttons(main._tools_drawer, btns)
+	var small: Array = []
+	var n_checked := 0
+	for b in btns:
+		if not b.is_visible_in_tree():
+			continue
+		var r: Rect2 = b.get_global_rect()
+		n_checked += 1
+		if r.size.y < 40.0 or r.size.x < 40.0:
+			small.append("%s %.0fx%.0f" % [b.text, r.size.x, r.size.y])
+	check(n_checked >= 20, "서랍 버튼 검사 대상 20개 이상", str(n_checked))
+	check(small.is_empty(), "설정·도구 서랍의 모든 버튼이 최소 터치 크기(>=40px)", ", ".join(small))
+	# 도구 버튼 최소 높이 44px(엄지 기준) — 네 탭 모두 확인
+	var min_tool_h := 999.0
+	var min_tool_w := 999.0
+	for tab in ["elements", "metals", "rigid", "machine"]:
+		main._on_tab_pressed(tab)
+		await process_frame
+		for id in main._tool_buttons.keys():
+			var r3: Rect2 = main._tool_buttons[id].get_global_rect()
+			min_tool_h = minf(min_tool_h, r3.size.y)
+			min_tool_w = minf(min_tool_w, r3.size.x)
+	check(min_tool_h >= 44.0, "도구 버튼 최소 높이 44px 이상(모든 탭)", "%.1f" % min_tool_h)
+	check(min_tool_w >= 40.0, "도구 버튼 최소 폭 40px 이상", "%.1f" % min_tool_w)
+	# 선택 도구 배지·힌트(작게 유지)
+	main._on_tab_pressed("elements")
+	main._select_tool("mat_%d" % Materials.WATER)
+	check(main._tool_badge != null and main._tool_badge.text.contains("도구") and main._tool_badge.text.contains("물"), "선택 중인 도구 배지 표시", main._tool_badge.text)
+	check(main._hint_label != null and main._hint_label.get_theme_font_size("font_size") <= 13, "힌트 글자 13px 이하로 작게 유지")
+	check(main._tool_badge.get_theme_font_size("font_size") <= 13, "도구 배지 글자 13px 이하로 작게 유지")
+	# 서랍이 덮은 터치는 캔버스로 전달되지 않는다(차단 목록에 서랍 포함)
+	main._refresh_input_blockers()
+	var blocked_ok := false
+	var tcenter: Vector2 = main._tools_drawer.get_global_rect().get_center()
+	for r2 in main._canvas.blocked_rects:
+		if (r2 as Rect2).has_point(tcenter):
+			blocked_ok = true
+	check(blocked_ok, "서랍이 덮은 터치는 캔버스 입력 차단 목록에 포함")
+	main.queue_free()
+	await process_frame
+	await process_frame
+
+
+# ---------------------------------------------------------------- 34 철배 vs 쇠덩어리 프리셋 (alpha.5)
+
+func _test_boat_preset() -> void:
+	print("[34] boat buoyancy preset (320×240)")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	main.paused = true
+	await process_frame
+	await process_frame
+	main.paused = true
+	main.size = Vector2(1280, 720)
+	main._apply_layout()
+	main._on_preset_selected(6)
+	main.paused = true
+	await process_frame
+	check(main._screen_mode == 1 and main.grid.w == 320 and main.grid.h == 240, "프리셋 6: 320×240 넓은 정밀 모드로 전환")
+	check(main._preset_option.item_count == 7 and main.PRESET_NAMES[6] == "철배 vs 쇠덩어리 부력 실험", "프리셋 이름: 철배 vs 쇠덩어리 부력 실험")
+	check(main.rigid.get_dynamic_count() == 3, "프리셋 6: 쇠덩어리·철배·나무배 3개", str(main.rigid.get_dynamic_count()))
+	check(_count(main.grid, Materials.WATER) > 20000, "프리셋 6: 넓은 수조에 물이 가득", str(_count(main.grid, Materials.WATER)))
+	var shapes: Array = []
+	for b in main.rigid.get_bodies():
+		var inf: Dictionary = b.get_meta("info")
+		shapes.append(inf.shape)
+	check(shapes.count("blob") == 3, "프리셋 6: 세 물체 모두 그린 구조물(blob)")
+	var iron_boat = main.rigid.get_bodies()[1]
+	var wood_boat = main.rigid.get_bodies()[2]
+	var chunk = main.rigid.get_bodies()[0]
+	for f in range(400):
+		if f % 2 == 0:
+			main._simulate_tick()
+		await physics_frame
+	var ih: Dictionary = iron_boat.get_meta("info")
+	var wh: Dictionary = wood_boat.get_meta("info")
+	var chh: Dictionary = chunk.get_meta("info")
+	check(chunk.position.y > 100.0, "프리셋 6: 꽉 찬 철 덩어리는 가라앉음", "y=%.1f" % chunk.position.y)
+	check(iron_boat.position.y < 80.0 and iron_boat.position.y > 55.0, "프리셋 6: U자 철배는 물에 뜸", "y=%.1f" % iron_boat.position.y)
+	check(int(ih.flooded) == 0 and float(ih.submerged) > 0.6 and float(ih.submerged) < 0.95, "프리셋 6: 철배 공기실은 말라 있고 잠긴 비율이 평형", "sub=%.2f flood=%d" % [float(ih.submerged), int(ih.flooded)])
+	check(wood_boat.position.y < 70.0 and wood_boat.position.y > 45.0, "프리셋 6: 나무배는 물 위에 높이 뜸", "y=%.1f" % wood_boat.position.y)
+	check(float(wh.submerged) > 0.02 and float(wh.submerged) < 0.25, "프리셋 6: 나무배는 조금만 잠김", "sub=%.2f" % float(wh.submerged))
+	check(int(wh.flooded) == 0, "프리셋 6: 나무배 공기실도 마름")
+	# 물리 프레임당 비용(참고): 틱 평균
+	print("  BENCH boat preset 320 tick_avg=%.3f ms" % main._tick_ms_avg)
 	main.queue_free()
 	await process_frame
 	await process_frame
